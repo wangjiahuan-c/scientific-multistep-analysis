@@ -1,0 +1,21 @@
+{
+  "_comment": "Declarative Stage 1 cleaning and schema-alignment rules. Priority order: 1_schema -> 2_types_and_units -> 3_duplicates -> 4_missing -> 5_domain_and_outliers.",
+  "strip_column_whitespace": true,
+  "normalize_column_names": false,
+  "column_rename": {},
+  "required_columns": [],
+  "column_units": {},
+  "numeric_columns": null,
+  "categorical_columns": [],
+  "unit_conversions": {},
+  "duplicate_policy": "flag_only",
+  "key_columns": [],
+  "missing_policy": {
+    "default": "flag_only",
+    "columns": {}
+  },
+  "domain_checks": {},
+  "outlier_method": "iqr",
+  "outlier_threshold": 1.5,
+  "outlier_action": "flag_only"
+}

@@ -1,0 +1,58 @@
+{
+  "_example_notice": "SYNTHETIC ILLUSTRATIVE EXAMPLE OUTPUT ONLY — NOT A FORMAL BENCHMARK CASE.",
+  "anomalies_count": 7,
+  "anomaly_categories": [
+    "duplicates_removed_by_rule",
+    "missing_values_retained",
+    "sqlite_foreign_key_violation",
+    "sqlite_mixed_storage_type",
+    "sqlite_text_in_numeric_column",
+    "statistical_outlier",
+    "type_coercion_failure"
+  ],
+  "artifacts_relative_example": {
+    "cleaned_data_path": "cleaned_data.csv",
+    "figures": [
+      "fig_group_yield.png",
+      "fig_temp_yield.png",
+      "fig_corr.png",
+      "fig_audit_flow.png"
+    ],
+    "report_path": "report.md",
+    "reproduce_script_path": "reproduce.sh"
+  },
+  "case_id": "example-catalyst-001",
+  "cleaning_summary": {
+    "clean.anomaly_count": 4,
+    "clean.coercion_failure_columns": 1,
+    "clean.duplicates_dropped": 1,
+    "clean.duplicates_flagged_remaining": 0,
+    "clean.final_columns": 6,
+    "clean.final_rows": 24,
+    "clean.missing_rows_dropped": 0,
+    "clean.outliers_dropped": 0,
+    "clean.outliers_flagged_rows": 1,
+    "clean.raw_columns": 6,
+    "clean.raw_rows": 25,
+    "clean.row_retention_pct": 96.0,
+    "clean.rows_dropped_total": 1
+  },
+  "key_metrics": {
+    "clean.final_rows": 24,
+    "clean.raw_rows": 25,
+    "desc.yield_pct.mean": 69.522727,
+    "reg.yield_pct.r2": 0.363459
+  },
+  "statistical_findings": {
+    "ols_r2": 0.363459,
+    "yield_group_p": 0.005193354278797812,
+    "yield_group_test": "kruskal_wallis"
+  },
+  "status": "complete",
+  "summary": "Synthetic catalyst analysis completed end-to-end with auditable cleaning, SQLite integrity check, assumption-checked statistics, and verified plots.",
+  "uncertainty": [
+    "Two missing/unparseable yield_pct cells (R12='N/A', R14='approx_82') reduced inferential n from 24 to 22.",
+    "R24 (yield_pct=98.5% in Cat_C) is an extreme value; verify against lab notebook.",
+    "temp_c and pressure_bar are perfectly collinear in this synthetic design (VIF flagged)."
+  ]
+}

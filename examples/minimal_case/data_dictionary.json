@@ -1,0 +1,12 @@
+{
+  "_example_notice": "SYNTHETIC ILLUSTRATIVE EXAMPLE ONLY.",
+  "dataset": "lab_catalyst_raw.csv",
+  "columns": {
+    "run_id": {"type": "string", "role": "identifier", "unique": true},
+    "Catalyst Type ": {"canonical_name": "catalyst", "type": "categorical", "allowed_values": ["Cat_A", "Cat_B", "Cat_C"]},
+    "Temp_C": {"canonical_name": "temp_c", "type": "numeric", "unit": "degC", "valid_range": [150, 350]},
+    "pressure_bar": {"canonical_name": "pressure_bar", "type": "numeric", "unit": "bar", "valid_range": [1.0, 20.0]},
+    "Yield_pct": {"canonical_name": "yield_pct", "type": "numeric", "unit": "%", "valid_range": [0, 100]},
+    "Selectivity_pct": {"canonical_name": "selectivity_pct", "type": "numeric", "unit": "%", "valid_range": [0, 100]}
+  }
+}

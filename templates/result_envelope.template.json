@@ -1,0 +1,26 @@
+{
+  "_comment": "Canonical audit envelope merged with all case-specific output_contract fields from /input/case.json.",
+  "case_id": "<exact case_id from /input/case.json>",
+  "status": "complete",
+  "generated_at_utc": "<ISO-8601 UTC timestamp>",
+  "summary": "<concise evidence-backed findings summary>",
+  "sources": {
+    "raw_snapshots": "/app/work/raw_snapshots.json",
+    "intake_manifest": "/app/work/intake_manifest.json",
+    "cleaning_audit_log": "/app/output/cleaning_audit_log.json",
+    "stats_results": "/app/output/stats_results.json",
+    "figures_manifest": "/app/output/figures_manifest.json",
+    "backfill_manifest": "/app/output/backfill_manifest.json"
+  },
+  "artifacts": {
+    "cleaned_data": "/app/output/cleaned_data.csv",
+    "report": "/app/output/report.md",
+    "reproduce_script": "/app/output/reproduce.sh",
+    "figures": []
+  },
+  "key_metrics": {},
+  "anomalies": [],
+  "uncertainty": [],
+  "limits": [],
+  "change_records": []
+}
