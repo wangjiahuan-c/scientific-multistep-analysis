@@ -246,9 +246,12 @@ def run_single_query(
     sql: str,
     export_csv: Optional[Path],
     anomalies: List[Dict[str, Any]],
+    sample_unit_col: Optional[str] = None,
+    question_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     rec: Dict[str, Any] = {
         "query_name": name,
+        "question_id": question_id,
         "sql": sql.strip(),
         "sql_sha256": sha256_text(sql.strip()),
         "executed_at_utc": utc_now_iso(),
@@ -256,6 +259,7 @@ def run_single_query(
         "elapsed_ms": None,
         "columns": [],
         "row_count": 0,
+        "join_fanout": None,
         "export_csv": None,
         "export_csv_sha256": None,
         "sample_rows": [],
@@ -288,6 +292,51 @@ def run_single_query(
         rec["columns"] = cols
         rec["row_count"] = len(rows)
         rec["sample_rows"] = [dict(zip(cols, r)) for r in rows[:10]] if cols else []
+
+        # Detect multi-table JOIN duplicate-weighting / fan-out when sample_unit_col is specified
+        # or when a JOIN query repeats an apparent entity identifier column
+        is_join_sql = bool(re.search(r"\bJOIN\b", sql, re.IGNORECASE))
+        check_unit_col = sample_unit_col
+        if check_unit_col is None and is_join_sql and cols:
+            for c in cols:
+                cl = c.lower()
+                if cl in ("id", "sample_id", "subject_id", "batch_id", "patient_id", "entity_id") or cl.endswith("_id"):
+                    check_unit_col = c
+                    break
+        if check_unit_col and check_unit_col in cols and len(rows) > 0:
+            col_idx = cols.index(check_unit_col)
+            unit_vals = [r[col_idx] for r in rows if r[col_idx] is not None]
+            distinct_units = len(set(unit_vals))
+            if distinct_units > 0 and len(rows) > distinct_units:
+                from collections import Counter
+                counts = Counter(unit_vals)
+                duped = [(k, v) for k, v in counts.items() if v > 1]
+                fanout_info = {
+                    "sample_unit_col": check_unit_col,
+                    "joined_row_count": len(rows),
+                    "distinct_sample_units": distinct_units,
+                    "duplicated_unit_count": len(duped),
+                    "fanout_ratio": round(len(rows) / distinct_units, 4),
+                    "sample_duplicated_units": [{"unit": k, "row_multiplicity": v} for k, v in duped[:10]],
+                }
+                rec["join_fanout"] = fanout_info
+                anomalies.append(
+                    make_anomaly(
+                        category="sqlite_join_fanout_duplicate_weighting",
+                        severity="error" if is_join_sql or sample_unit_col else "warning",
+                        source=name,
+                        column=check_unit_col,
+                        message=(
+                            f"Query '{name}' returned {len(rows)} rows for only {distinct_units} distinct "
+                            f"'{check_unit_col}' unit(s) (fan-out ratio {fanout_info['fanout_ratio']}x). "
+                            f"Aggregating parent-level attributes directly on joined rows causes duplicate weighting; "
+                            f"pre-aggregate child rows or deduplicate to '{check_unit_col}' grain first."
+                        ),
+                        action_taken="flagged_duplicate_weighting",
+                        needs_human_review=True,
+                        details=fanout_info,
+                    )
+                )
 
         if export_csv is not None:
             ensure_dir(export_csv.parent)
@@ -402,7 +451,17 @@ def main() -> int:
                 q_sql = str(item.get("sql") or "")
                 exp = item.get("export_csv")
                 exp_path = (args.out_dir / exp) if exp else (args.out_dir / f"query_{q_name}.csv")
-                query_logs.append(run_single_query(conn, q_name, q_sql, exp_path, anomalies))
+                query_logs.append(
+                    run_single_query(
+                        conn,
+                        q_name,
+                        q_sql,
+                        exp_path,
+                        anomalies,
+                        sample_unit_col=item.get("sample_unit_col"),
+                        question_id=item.get("question_id"),
+                    )
+                )
     finally:
         conn.close()
 

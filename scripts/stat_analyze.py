@@ -254,14 +254,24 @@ def analyze_group_comparison(df: Any, target: str, group_col: str, anomalies: Li
         diff_mean = float(np.mean(a) - np.mean(b))
         diff_median = float(np.median(a) - np.median(b))
 
-        # Student t, Welch t, Mann-Whitney U
+        # Student t, Welch t, Mann-Whitney U + 95% CI on mean difference (unrounded kept)
         t_eq_stat, t_eq_p = (None, None)
         t_w_stat, t_w_p = (None, None)
+        ci95_diff_low, ci95_diff_high = (None, None)
         if len(a) >= 2 and len(b) >= 2 and (float(np.var(a, ddof=1)) > 0 or float(np.var(b, ddof=1)) > 0):
             s1, p1 = stats.ttest_ind(a, b, equal_var=True)
             t_eq_stat, t_eq_p = round(float(s1), 6), float(p1)
             s2, p2 = stats.ttest_ind(a, b, equal_var=False)
             t_w_stat, t_w_p = round(float(s2), 6), float(p2)
+            va, vb = float(np.var(a, ddof=1)), float(np.var(b, ddof=1))
+            se_w = math.sqrt(va / len(a) + vb / len(b))
+            if se_w > 0:
+                df_w_num = (va / len(a) + vb / len(b)) ** 2
+                df_w_den = ((va / len(a)) ** 2) / (len(a) - 1) + ((vb / len(b)) ** 2) / (len(b) - 1)
+                df_w = df_w_num / df_w_den if df_w_den > 0 else (len(a) + len(b) - 2)
+                t_crit = float(stats.t.ppf(0.975, df=df_w))
+                ci95_diff_low = diff_mean - t_crit * se_w
+                ci95_diff_high = diff_mean + t_crit * se_w
 
         mw_u, mw_p, rank_biserial = None, None, None
         if len(a) >= 1 and len(b) >= 1:
@@ -279,17 +289,23 @@ def analyze_group_comparison(df: Any, target: str, group_col: str, anomalies: Li
             primary_test, primary_stat, primary_p = "mann_whitney_u", mw_u, mw_p
             rationale = "At least one group violated normality (Shapiro-Wilk p<0.05 or n<3); selected non-parametric Mann-Whitney U."
 
+        comp_dir = f"{g1} > {g2}" if diff_mean > 0 else (f"{g1} < {g2}" if diff_mean < 0 else f"{g1} == {g2}")
         tests_out = {
             "primary_test": primary_test,
             "primary_statistic": primary_stat,
             "primary_p_value": primary_p,
+            "unrounded_primary_p_value": primary_p,
             "selection_rationale": rationale,
+            "comparison_direction": comp_dir,
             "student_t_test": {"t_stat": t_eq_stat, "p_value": t_eq_p},
             "welch_t_test": {"t_stat": t_w_stat, "p_value": t_w_p},
             "mann_whitney_u": {"u_stat": mw_u, "p_value": mw_p, "rank_biserial_r": rank_biserial},
             "effect_sizes": {
                 "group_order": f"{g1} - {g2}",
                 "mean_diff": round(diff_mean, 6),
+                "unrounded_mean_diff": diff_mean,
+                "ci95_mean_diff": [round(ci95_diff_low, 6), round(ci95_diff_high, 6)] if ci95_diff_low is not None else None,
+                "unrounded_ci95_mean_diff": [ci95_diff_low, ci95_diff_high] if ci95_diff_low is not None else None,
                 "median_diff": round(diff_median, 6),
                 "cohens_d": cohen_d,
                 "hedges_g": hedges_g,
@@ -699,26 +715,36 @@ def main() -> int:
     parser.add_argument("--corr-focus", type=str, default=None, help="Optional single target column for correlation analysis.")
     parser.add_argument("--cat-pair", action="append", default=[], help="Categorical pair colA:colB for contingency analysis.")
     parser.add_argument("--sensitivity-masks", type=Path, default=None, help="Optional Stage 1 sensitivity_masks.json for outlier/duplicate sensitivity reruns.")
+    parser.add_argument("--namespace", type=str, default="primary", help="Analysis namespace (e.g. 'primary' or 'sensitivity') to prevent metric collisions.")
+    parser.add_argument("--out-name", type=str, default="stats_results.json", help="Output JSON filename inside --out-dir.")
     args = parser.parse_args()
 
+    ns = sanitize_identifier(args.namespace or "primary")
+    is_primary_ns = (ns == "primary")
     ensure_dir(args.out_dir)
     anomalies: List[Dict[str, Any]] = []
     metrics: Dict[str, Any] = {}
 
+    def put_metric(short_key: str, value: Any) -> None:
+        metrics[f"{ns}.{short_key}"] = value
+        if is_primary_ns:
+            metrics[short_key] = value
+
     if not args.input.exists():
         anomalies.append(make_anomaly(category="missing_input", severity="error", source=str(args.input), message="Input CSV missing."))
-        write_json(args.out_dir / "stats_results.json", {"schema_version": SCHEMA_VERSION, "status": "error", "anomalies": anomalies, "metrics": {}})
+        write_json(args.out_dir / args.out_name, {"schema_version": SCHEMA_VERSION, "analysis_scope": ns, "status": "error", "anomalies": anomalies, "metrics": {}})
         return 1
 
     df = pd.read_csv(args.input)
     input_sha = sha256_file(args.input)
     n_rows, n_cols = df.shape
-    metrics["stats.n_rows"] = n_rows
-    metrics["stats.n_columns"] = n_cols
+    metrics[f"{ns}.n"] = n_rows
+    put_metric("stats.n_rows", n_rows)
+    put_metric("stats.n_columns", n_cols)
 
     if n_rows == 0:
         anomalies.append(make_anomaly(category="empty_table", severity="error", source=str(args.input), message="Cleaned CSV has 0 rows; statistical analysis skipped."))
-        write_json(args.out_dir / "stats_results.json", {"schema_version": SCHEMA_VERSION, "status": "empty_input", "anomalies": anomalies, "metrics": metrics})
+        write_json(args.out_dir / args.out_name, {"schema_version": SCHEMA_VERSION, "analysis_scope": ns, "status": "empty_input", "anomalies": anomalies, "metrics": metrics})
         return 0
 
     # Identify numeric columns (excluding internal audit columns if present)
@@ -763,7 +789,7 @@ def main() -> int:
         cid = sanitize_identifier(c)
         for k_stat in ("n", "n_missing", "mean", "sd", "median", "iqr", "min", "max", "ci95_low", "ci95_high"):
             if k_stat in d:
-                metrics[f"desc.{cid}.{k_stat}"] = d[k_stat]
+                put_metric(f"desc.{cid}.{k_stat}", d[k_stat])
         if d.get("min") is not None and d.get("max") is not None:
             rng = float(d["max"]) - float(d["min"])
             if rng > 0:
@@ -803,19 +829,25 @@ def main() -> int:
                 tid = sanitize_identifier(t)
                 if res.get("status") == "ok":
                     tst = res["tests"]
-                    metrics[f"group.{tid}.by.{gid}.primary_test"] = tst["primary_test"]
-                    metrics[f"group.{tid}.by.{gid}.primary_stat"] = tst["primary_statistic"]
-                    metrics[f"group.{tid}.by.{gid}.primary_p"] = tst["primary_p_value"]
-                    metrics[f"group.{tid}.by.{gid}.levene_p"] = res["assumptions"]["levene_brown_forsythe_p"]
+                    put_metric(f"group.{tid}.by.{gid}.n_used", res["n_used"])
+                    put_metric(f"group.{tid}.by.{gid}.primary_test", tst["primary_test"])
+                    put_metric(f"group.{tid}.by.{gid}.primary_stat", tst["primary_statistic"])
+                    put_metric(f"group.{tid}.by.{gid}.primary_p", tst["primary_p_value"])
+                    put_metric(f"group.{tid}.by.{gid}.levene_p", res["assumptions"]["levene_brown_forsythe_p"])
+                    if "comparison_direction" in tst:
+                        put_metric(f"group.{tid}.by.{gid}.direction", tst["comparison_direction"])
+                    eff = tst.get("effect_sizes") or {}
+                    if "unrounded_mean_diff" in eff:
+                        put_metric(f"group.{tid}.by.{gid}.mean_diff", eff["unrounded_mean_diff"])
 
     # 3. Correlations
     correlations = analyze_correlations(df, numeric_cols, focus_target=args.corr_focus or args.regression_target) if len(numeric_cols) >= 2 else {"n_pairs": 0, "pairs": []}
     for rec in correlations.get("pairs", [])[:30]:
         if "pearson_r" in rec:
             a_id, b_id = sanitize_identifier(rec["var_a"]), sanitize_identifier(rec["var_b"])
-            metrics[f"corr.{a_id}.{b_id}.pearson_r"] = rec["pearson_r"]
-            metrics[f"corr.{a_id}.{b_id}.spearman_rho"] = rec["spearman_rho"]
-            metrics[f"corr.{a_id}.{b_id}.spearman_p_fdr"] = rec.get("spearman_p_fdr_bh")
+            put_metric(f"corr.{a_id}.{b_id}.pearson_r", rec["pearson_r"])
+            put_metric(f"corr.{a_id}.{b_id}.spearman_rho", rec["spearman_rho"])
+            put_metric(f"corr.{a_id}.{b_id}.spearman_p_fdr", rec.get("spearman_p_fdr_bh"))
 
     # 4. OLS Regression
     regression: Optional[Dict[str, Any]] = None
@@ -840,12 +872,12 @@ def main() -> int:
             regression = run_ols_regression(df, args.regression_target, preds, anomalies)
             if regression.get("status") == "ok":
                 rt_id = sanitize_identifier(args.regression_target)
-                metrics[f"reg.{rt_id}.n"] = regression["n"]
-                metrics[f"reg.{rt_id}.r2"] = regression["r2"]
-                metrics[f"reg.{rt_id}.adj_r2"] = regression["adj_r2"]
-                metrics[f"reg.{rt_id}.rmse"] = regression["rmse"]
-                metrics[f"reg.{rt_id}.mae"] = regression["mae"]
-                metrics[f"reg.{rt_id}.f_pvalue"] = regression["f_pvalue"]
+                put_metric(f"reg.{rt_id}.n", regression["n"])
+                put_metric(f"reg.{rt_id}.r2", regression["r2"])
+                put_metric(f"reg.{rt_id}.adj_r2", regression["adj_r2"])
+                put_metric(f"reg.{rt_id}.rmse", regression["rmse"])
+                put_metric(f"reg.{rt_id}.mae", regression["mae"])
+                put_metric(f"reg.{rt_id}.f_pvalue", regression["f_pvalue"])
 
     # 5. Categorical contingency tests
     categorical_tests: List[Dict[str, Any]] = []
@@ -857,8 +889,8 @@ def main() -> int:
             cres = analyze_categorical_pair(df, ca, cb)
             categorical_tests.append(cres)
             if cres.get("status") == "ok":
-                metrics[f"cat.{sanitize_identifier(ca)}.{sanitize_identifier(cb)}.primary_p"] = cres["primary_p_value"]
-                metrics[f"cat.{sanitize_identifier(ca)}.{sanitize_identifier(cb)}.cramers_v"] = cres["cramers_v"]
+                put_metric(f"cat.{sanitize_identifier(ca)}.{sanitize_identifier(cb)}.primary_p", cres["primary_p_value"])
+                put_metric(f"cat.{sanitize_identifier(ca)}.{sanitize_identifier(cb)}.cramers_v", cres["cramers_v"])
 
     # 6. Automatic Sensitivity Analysis (without flagged outliers / without extra duplicates)
     sensitivity: Dict[str, Any] = {}
@@ -873,15 +905,31 @@ def main() -> int:
                 keep_idx = [not bool(x) for x in flag_list]
                 sub_df = df.loc[keep_idx].copy()
                 sub_res: Dict[str, Any] = {"n_excluded": n_flagged, "n_remaining": len(sub_df)}
+                metrics[f"sensitivity.{label}.n"] = len(sub_df)
+                metrics[f"sensitivity.{label}.n_excluded"] = n_flagged
+                for tc in target_cols:
+                    sd_t = descriptive_stats(sub_df[tc].to_numpy(dtype=float))
+                    if "mean" in sd_t:
+                        metrics[f"sensitivity.{label}.desc.{sanitize_identifier(tc)}.mean"] = sd_t["mean"]
+                        metrics[f"sensitivity.{label}.desc.{sanitize_identifier(tc)}.n"] = sd_t["n"]
                 if args.group_col and args.group_col in sub_df.columns and target_cols:
                     sub_res["group_primary_p"] = {}
+                    gid = sanitize_identifier(args.group_col)
                     for t in target_cols:
                         sr = analyze_group_comparison(sub_df, t, args.group_col, [])
                         if sr.get("status") == "ok":
+                            tid = sanitize_identifier(t)
+                            s_dir = sr["tests"].get("comparison_direction")
+                            p_dir = (group_comparisons.get(t, {}).get("tests") or {}).get("comparison_direction")
                             sub_res["group_primary_p"][t] = {
                                 "primary_test": sr["tests"]["primary_test"],
                                 "primary_p": sr["tests"]["primary_p_value"],
+                                "comparison_direction": s_dir,
+                                "direction_consistent_with_primary": (s_dir == p_dir) if (s_dir and p_dir) else None,
                             }
+                            metrics[f"sensitivity.{label}.group.{tid}.by.{gid}.primary_p"] = sr["tests"]["primary_p_value"]
+                            if "unrounded_mean_diff" in (sr["tests"].get("effect_sizes") or {}):
+                                metrics[f"sensitivity.{label}.group.{tid}.by.{gid}.mean_diff"] = sr["tests"]["effect_sizes"]["unrounded_mean_diff"]
                 if args.regression_target and regression and regression.get("status") == "ok":
                     sreg = run_ols_regression(sub_df, args.regression_target, regression["predictors"], [])
                     if sreg.get("status") == "ok":
@@ -897,6 +945,7 @@ def main() -> int:
 
     payload = {
         "schema_version": SCHEMA_VERSION,
+        "analysis_scope": ns,
         "stage": "stage_2_statistical_analysis",
         "generated_at_utc": utc_now_iso(),
         "status": "ok",
@@ -913,7 +962,7 @@ def main() -> int:
         "metrics": metrics,
     }
 
-    out_path = args.out_dir / "stats_results.json"
+    out_path = args.out_dir / args.out_name
     write_json(out_path, payload)
     print(
         json.dumps(

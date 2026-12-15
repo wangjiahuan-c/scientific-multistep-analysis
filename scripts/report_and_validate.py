@@ -1,26 +1,31 @@
 #!/usr/bin/env python3
-"""Stage 4: Single-Source-of-Truth (SSOT) report backfill, number reconciliation, and output_contract validator.
+"""Stage 4: Namespaced SSOT report backfill, visible-number & claims reconciliation,
+independent raw-record/SQL verification, and output_contract validation.
 
-Capabilities:
-1. Render a Markdown report template by filling {{metric_id}} or {{metric_id:.4f}} directly
-   from computed JSON outputs (cleaning_audit_log.json, stats_results.json, sqlite_audit.json),
-   producing backfill_manifest.json for zero-drift provenance.
-2. Reconcile inline metric assertions (<!-- metric:ID=VALUE -->) in any report.md and numeric
-   fields in result.json against computed JSON metrics within floating-point tolerance.
-3. Validate /app/output/result.json against /input/case.json output_contract, strict JSON rules
-   (no NaN/Infinity), case_id match, provenance fields, and existence of referenced artifact files.
-4. Generate a standalone runnable reproduce.sh script recording input hashes and replay commands.
+Key guarantees:
+1. Primary vs sensitivity namespace isolation: colliding metric keys with differing values
+   NEVER overwrite silently (order-invariant merge; collisions raise or fail validation).
+2. Exact integer comparison (999 != 1000), display-precision continuous comparison, and
+   unrounded direction / significance-threshold guards (0.0496 != 0.0504).
+3. Visible prose & table reconciliation + zero-check honesty: reports without markers cannot
+   pass as verified with checks_count=0; visible numeric claims are scanned and localized.
+4. Question-driven claims ledger & independent raw-record/SQL recomputation (avoiding same-bug
+   self-verification and detecting multi-table JOIN duplicate weighting).
+5. Partial-delivery support: when one query or primary model fails, completed cleaning,
+   descriptives, figures, and other answered questions still pass validation honestly.
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
 import re
+import sqlite3
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -40,23 +45,168 @@ from _common import (  # noqa: E402
 PLACEHOLDER_RE = re.compile(r"\{\{\s*([A-Za-z0-9_.\-]+)(?::([^}]+))?\s*\}\}")
 INLINE_CLAIM_RE = re.compile(r"<!--\s*metric:([A-Za-z0-9_.\-]+)\s*=\s*([^\s>]+)\s*-->")
 
+INT_METRIC_SUFFIXES = (
+    ".n",
+    ".n_rows",
+    ".n_columns",
+    ".n_used",
+    ".n_total",
+    ".n_missing",
+    ".n_excluded",
+    ".n_remaining",
+    ".row_count",
+    ".count",
+    ".df",
+    ".df1",
+    ".table_count",
+    ".view_count",
+    ".fk_violation_count",
+    ".queries_executed",
+    ".queries_succeeded",
+    ".final_rows",
+    ".raw_rows",
+)
+DIRECTIONAL_TOKENS = (
+    "mean_diff",
+    "median_diff",
+    "delta",
+    "diff",
+    "cohens_d",
+    "hedges_g",
+    "pearson_r",
+    "spearman_rho",
+    "kendall_tau",
+    "rank_biserial",
+    "slope",
+    "coef",
+    "effect",
+)
+PVALUE_TOKENS = (
+    "_p",
+    ".p",
+    "pvalue",
+    "p_val",
+    "p_value",
+    "p_fdr",
+    "p_holm",
+    "p_adj",
+    "levene_p",
+    "shapiro_p",
+    "f_pvalue",
+)
 
-def load_merged_metrics(paths: List[Path]) -> Tuple[Dict[str, Any], Dict[str, str], List[Dict[str, Any]]]:
-    """Merge flat `metrics` dicts from one or more JSON stage outputs."""
-    merged: Dict[str, Any] = {}
-    metric_sources: Dict[str, str] = {}
-    source_files: List[Dict[str, Any]] = []
+VISIBLE_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
+    ("n", re.compile(r"(?:\bn\s*=\s*|样本量\s*[=:为是]?\s*)(\d+)\b", re.IGNORECASE)),
+    ("mean", re.compile(r"(?:\bmean\s*[=:]\s*|均值\s*[=:为是]?\s*)([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)", re.IGNORECASE)),
+    ("median", re.compile(r"(?:\bmedian\s*[=:]\s*|中位数\s*[=:为是]?\s*)([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)", re.IGNORECASE)),
+    ("p", re.compile(r"(?:\bp(?:-value)?\s*[=]\s*)([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?\d+)?)", re.IGNORECASE)),
+    ("mean_diff", re.compile(r"(?:\bmean[_\s]diff\s*[=:]\s*|均值差\s*[=:为是]?\s*)([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)", re.IGNORECASE)),
+]
 
-    for p in paths:
+
+class MetricCollisionError(ValueError):
+    """Raised when multiple metric files define the same metric key with conflicting values."""
+
+    def __init__(self, collisions: List[Dict[str, Any]]):
+        self.collisions = collisions
+        summary = "; ".join(
+            f"{c['metric_id']}: " + " vs ".join(f"{e['source']}={e['value']!r}" for e in c["entries"])
+            for c in collisions[:5]
+        )
+        super().__init__(
+            f"Metric key collision detected (silent overwrite forbidden): {summary}. "
+            "Namespace primary and sensitivity files separately (e.g. primary.n vs sensitivity.n or --metrics-json scope=file.json)."
+        )
+
+
+def _parse_metric_source_arg(item: Union[Path, str]) -> Tuple[Optional[str], Path]:
+    if isinstance(item, Path):
+        return None, item
+    s = str(item)
+    # Match explicit namespace=path (avoid confusing Windows drive letters like D:\...)
+    m = re.match(r"^([A-Za-z][A-Za-z0-9_.\-]{1,})=(.+)$", s)
+    if m:
+        return m.group(1).strip(), Path(m.group(2).strip())
+    return None, Path(s)
+
+
+def _values_identical(a: Any, b: Any) -> bool:
+    if type(a) is bool or type(b) is bool:
+        return a is b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        if math.isnan(a) and math.isnan(b):
+            return True
+        return float(a) == float(b)
+    return a == b
+
+
+def load_merged_metrics_with_collisions(
+    paths: Sequence[Union[Path, str]],
+) -> Tuple[Dict[str, Any], Dict[str, str], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Order-invariant metric merge with explicit namespace support and zero silent overwrites."""
+    parsed_items = [_parse_metric_source_arg(p) for p in paths]
+    # Sort canonically by (resolved path, explicit scope) so behavior is 100% invariant to CLI file order
+    existing_records: List[Tuple[str, Optional[str], Path]] = []
+    for scope_override, p in parsed_items:
         if not p.exists():
             continue
+        existing_records.append((str(p.resolve()), scope_override, p))
+    existing_records.sort(key=lambda x: (x[0], x[1] or ""))
+
+    entries_by_key: Dict[str, List[Dict[str, Any]]] = {}
+    source_files: List[Dict[str, Any]] = []
+
+    for res_path, scope_override, p in existing_records:
         data = read_json(p)
-        source_files.append({"path": str(p.resolve()), "sha256": sha256_file(p)})
+        file_scope = scope_override or (
+            str(data.get("analysis_scope")).strip()
+            if isinstance(data, dict) and data.get("analysis_scope")
+            else None
+        )
+        source_files.append({
+            "path": res_path,
+            "name": p.name,
+            "scope": file_scope,
+            "sha256": sha256_file(p),
+        })
         m = data.get("metrics") if isinstance(data, dict) else None
-        if isinstance(m, dict):
-            for k, v in m.items():
-                merged[str(k)] = v
-                metric_sources[str(k)] = str(p.name)
+        if not isinstance(m, dict):
+            continue
+        for raw_k, v in m.items():
+            k = str(raw_k)
+            if scope_override and not k.startswith(f"{scope_override}."):
+                k = f"{scope_override}.{k}"
+            elif file_scope and file_scope != "primary" and not k.startswith(f"{file_scope}.") and not k.startswith("sensitivity."):
+                k = f"{file_scope}.{k}"
+            elif file_scope == "primary" and "." not in k:
+                # Auto-namespace bare keys when file declares primary scope (e.g. primary.n)
+                k = f"primary.{k}"
+            entries_by_key.setdefault(k, []).append({"source": p.name, "path": res_path, "value": v})
+
+    merged: Dict[str, Any] = {}
+    metric_sources: Dict[str, str] = {}
+    collisions: List[Dict[str, Any]] = []
+
+    for k in sorted(entries_by_key.keys()):
+        ents = entries_by_key[k]
+        first_val = ents[0]["value"]
+        if all(_values_identical(e["value"], first_val) for e in ents[1:]):
+            merged[k] = first_val
+            metric_sources[k] = ents[0]["source"]
+        else:
+            collisions.append({"metric_id": k, "entries": ents})
+
+    return merged, metric_sources, source_files, collisions
+
+
+def load_merged_metrics(
+    paths: Sequence[Union[Path, str]],
+    allow_collisions: bool = False,
+) -> Tuple[Dict[str, Any], Dict[str, str], List[Dict[str, Any]]]:
+    """Merge metric JSONs without silent overwrite. Raises MetricCollisionError on value conflict."""
+    merged, metric_sources, source_files, collisions = load_merged_metrics_with_collisions(paths)
+    if collisions and not allow_collisions:
+        raise MetricCollisionError(collisions)
     return merged, metric_sources, source_files
 
 
@@ -126,59 +276,508 @@ def render_ssot_report(
     return manifest
 
 
-def values_match(reported: Any, truth: Any, rtol: float = 1e-3, atol: float = 1e-3) -> Tuple[bool, str]:
+def _is_integer_metric(truth: Any, metric_id: str) -> bool:
+    if isinstance(truth, int) and not isinstance(truth, bool):
+        return True
+    mid = (metric_id or "").lower()
+    return mid == "n" or any(mid.endswith(sfx) for sfx in INT_METRIC_SUFFIXES)
+
+
+def _is_pvalue_metric(metric_id: str) -> bool:
+    mid = (metric_id or "").lower()
+    return mid == "p" or any(tok in mid for tok in PVALUE_TOKENS)
+
+
+def _is_directional_metric(metric_id: str) -> bool:
+    mid = (metric_id or "").lower()
+    return any(tok in mid for tok in DIRECTIONAL_TOKENS)
+
+
+def _infer_display_tolerance(reported: Any) -> float:
+    """Infer half-ULP rounding tolerance from displayed representation."""
+    s = str(reported).strip()
+    m_sci = re.fullmatch(r"[+-]?(\d+)(?:\.(\d+))?[eE]([+-]?\d+)", s)
+    if m_sci:
+        dec = len(m_sci.group(2) or "")
+        exp = int(m_sci.group(3))
+        return 0.5 * (10.0 ** (exp - dec)) + 1e-12
+    m_dec = re.fullmatch(r"[+-]?\d+\.(\d+)", s)
+    if m_dec:
+        dec = len(m_dec.group(1))
+        return 0.5 * (10.0 ** (-dec)) + 1e-9
+    m_int = re.fullmatch(r"[+-]?\d+", s)
+    if m_int:
+        return 0.5 + 1e-9
+    return 1e-6
+
+
+def values_match(
+    reported: Any,
+    truth: Any,
+    rtol: Optional[float] = None,
+    atol: Optional[float] = None,
+    metric_id: str = "",
+) -> Tuple[bool, str]:
+    """Strict scientific value comparator:
+    - Integer/count metrics require exact equality (999 != 1000).
+    - Continuous metrics use display-precision half-ULP tolerance (or explicit workorder tol).
+    - Signed effects/differences reject sign flips on unrounded values.
+    - P-values reject threshold crossings across alpha in {0.05, 0.01, 0.001} (0.0496 != 0.0504).
+    """
     if truth is None and (reported is None or str(reported).upper() in ("N/A", "NULL", "NONE")):
         return True, "both_null"
+    if isinstance(truth, bool):
+        ok = str(reported).strip().lower() == str(truth).lower()
+        return ok, "bool_match" if ok else f"bool_mismatch (reported={reported!r}, truth={truth!r})"
     try:
         r_num = float(reported)
         t_num = float(truth)
         if not (math.isfinite(r_num) and math.isfinite(t_num)):
             return False, "non_finite"
-        diff = abs(r_num - t_num)
-        tol = max(atol, rtol * abs(t_num))
-        if diff <= tol:
-            return True, f"numeric_match (diff={diff:.6g} <= tol={tol:.6g})"
-        return False, f"numeric_drift (reported={r_num}, truth={t_num}, diff={diff:.6g} > tol={tol:.6g})"
     except (TypeError, ValueError):
         ok = str(reported).strip() == str(truth).strip()
         return ok, "exact_string_match" if ok else f"string_mismatch (reported={reported!r}, truth={truth!r})"
+
+    # 1. Exact integer comparison for counts / sample sizes / degrees of freedom
+    if _is_integer_metric(truth, metric_id) and rtol is None and atol is None:
+        if abs(r_num - t_num) == 0.0 and float(r_num).is_integer():
+            return True, "exact_integer_match"
+        return False, f"integer_mismatch (reported={reported}, truth={truth}, exact comparison required)"
+
+    # 2. Direction guard on unrounded signed estimates
+    if _is_directional_metric(metric_id) and t_num != 0.0:
+        if (r_num > 0 and t_num < 0) or (r_num < 0 and t_num > 0) or (r_num == 0 and abs(t_num) > 1e-12):
+            return False, f"direction_flip (reported={r_num}, truth={t_num} have opposite signs)"
+
+    # 3. Significance-threshold guard on unrounded p-values
+    if _is_pvalue_metric(metric_id):
+        for alpha in (0.05, 0.01, 0.001):
+            if (r_num < alpha) != (t_num < alpha):
+                return False, f"significance_threshold_flip at alpha={alpha} (reported={r_num}, truth={t_num})"
+
+    # 4. Tolerance comparison (explicit workorder tolerance OR inferred display precision)
+    diff = abs(r_num - t_num)
+    if rtol is not None or atol is not None:
+        tol = max(float(atol or 0.0), float(rtol or 0.0) * abs(t_num))
+    else:
+        tol = _infer_display_tolerance(reported)
+
+    if diff <= tol:
+        return True, f"numeric_match (diff={diff:.6g} <= tol={tol:.6g})"
+    return False, f"numeric_drift (reported={reported}, truth={truth}, diff={diff:.6g} > tol={tol:.6g})"
+
+
+def _resolve_primary_metric(metrics: Dict[str, Any], kind: str) -> List[Tuple[str, Any]]:
+    """Find authoritative primary metric keys matching a visible label kind (n, mean, median, p, mean_diff)."""
+    candidates: List[Tuple[str, Any]] = []
+    for k, v in sorted(metrics.items()):
+        kl = k.lower()
+        if kl.startswith("sensitivity."):
+            continue
+        if kind == "n" and (kl in ("n", "primary.n", "stats.n_rows", "primary.stats.n_rows") or kl.endswith(".n") or kl.endswith(".n_used")):
+            candidates.append((k, v))
+        elif kind == "mean" and (kl in ("mean", "primary.mean") or kl.endswith(".mean")):
+            candidates.append((k, v))
+        elif kind == "median" and (kl in ("median", "primary.median") or kl.endswith(".median")):
+            candidates.append((k, v))
+        elif kind == "p" and (kl in ("p", "primary.p") or kl.endswith(".primary_p") or kl.endswith(".f_pvalue")):
+            candidates.append((k, v))
+        elif kind == "mean_diff" and (kl in ("mean_diff", "primary.mean_diff") or kl.endswith(".mean_diff")):
+            candidates.append((k, v))
+    return candidates
 
 
 def reconcile_report_and_metrics(
     report_path: Optional[Path],
     result_data: Optional[Dict[str, Any]],
     metrics: Dict[str, Any],
-    rtol: float = 1e-3,
-    atol: float = 1e-3,
+    rtol: Optional[float] = None,
+    atol: Optional[float] = None,
+    backfill_manifest_path: Optional[Path] = None,
+    claims: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     checks: List[Dict[str, Any]] = []
     mismatches: List[Dict[str, Any]] = []
+    uncovered_visible_numbers: List[Dict[str, Any]] = []
+    coverage_status = "verified"
 
     if report_path and report_path.exists():
         text = report_path.read_text(encoding="utf-8-sig")
+        lines = text.splitlines()
         unresolved = re.findall(r"\[MISSING_METRIC:[^\]]+\]|\{\{[^}]+\}\}", text)
         for u in unresolved:
             mismatches.append({"location": "report.md", "issue": "unresolved_placeholder", "detail": u})
 
-        for m in INLINE_CLAIM_RE.finditer(text):
-            mid, val_str = m.group(1), m.group(2)
-            if mid not in metrics:
-                mismatches.append({"location": "report.md", "metric_id": mid, "issue": "unknown_metric_id", "reported": val_str})
-                continue
-            ok, reason = values_match(val_str, metrics[mid], rtol=rtol, atol=atol)
-            rec = {"location": "report.md", "metric_id": mid, "reported": val_str, "truth": metrics[mid], "passed": ok, "reason": reason}
-            checks.append(rec)
-            if not ok:
-                mismatches.append(rec)
+        # 1. Reconcile inline <!-- metric:ID=VALUE --> assertions
+        marker_lines: set[int] = set()
+        for line_no, line in enumerate(lines, start=1):
+            for m in INLINE_CLAIM_RE.finditer(line):
+                marker_lines.add(line_no)
+                mid, val_str = m.group(1), m.group(2)
+                if mid not in metrics:
+                    mismatches.append({"location": f"report.md:L{line_no}", "metric_id": mid, "issue": "unknown_metric_id", "reported": val_str})
+                    continue
+                ok, reason = values_match(val_str, metrics[mid], rtol=rtol, atol=atol, metric_id=mid)
+                rec = {
+                    "location": f"report.md:L{line_no}",
+                    "metric_id": mid,
+                    "reported": val_str,
+                    "truth": metrics[mid],
+                    "passed": ok,
+                    "reason": reason,
+                }
+                checks.append(rec)
+                if not ok:
+                    mismatches.append(rec)
 
+        # 2. Verify backfill_manifest.json if present (catches manual post-render edits!)
+        bf_path = backfill_manifest_path
+        if bf_path is None:
+            cand_bf = report_path.parent / "backfill_manifest.json"
+            if cand_bf.exists():
+                bf_path = cand_bf
+        manifest_verified_texts: set[str] = set()
+        if bf_path and bf_path.exists():
+            try:
+                bf_obj = read_json(bf_path)
+                if bf_obj.get("report_sha256") and bf_obj["report_sha256"] != sha256_file(report_path):
+                    mismatches.append({
+                        "location": "report.md",
+                        "issue": "report_modified_after_backfill",
+                        "detail": "report.md SHA-256 differs from backfill_manifest.json; re-render or reconcile all visible numbers.",
+                    })
+                for sub in bf_obj.get("substitutions", []):
+                    mid = sub.get("metric_id")
+                    rtxt = str(sub.get("rendered_text"))
+                    manifest_verified_texts.add(rtxt)
+                    if mid in metrics:
+                        ok, reason = values_match(rtxt, metrics[mid], rtol=rtol, atol=atol, metric_id=mid)
+                        present_in_text = rtxt in text
+                        if not present_in_text:
+                            ok = False
+                            reason = f"backfilled text {rtxt!r} no longer found in report.md"
+                        rec = {
+                            "location": "report.md(backfill_manifest)",
+                            "metric_id": mid,
+                            "reported": rtxt,
+                            "truth": metrics[mid],
+                            "passed": ok,
+                            "reason": reason,
+                        }
+                        checks.append(rec)
+                        if not ok:
+                            mismatches.append(rec)
+            except Exception as exc:
+                mismatches.append({"location": str(bf_path), "issue": "invalid_backfill_manifest", "detail": str(exc)})
+
+        # 3. Scan visible prose & table numeric assertions on lines WITHOUT inline markers
+        for line_no, line in enumerate(lines, start=1):
+            if line_no in marker_lines:
+                continue
+            for kind, pat in VISIBLE_PATTERNS:
+                for vm in pat.finditer(line):
+                    val_str = vm.group(1)
+                    if val_str in manifest_verified_texts:
+                        continue
+                    cands = _resolve_primary_metric(metrics, kind)
+                    if cands:
+                        # Check if the visible number matches ANY authoritative primary metric of this kind
+                        matched_any = False
+                        best_fail = None
+                        for mid, tval in cands:
+                            ok, reason = values_match(val_str, tval, rtol=rtol, atol=atol, metric_id=mid)
+                            if ok:
+                                matched_any = True
+                                checks.append({
+                                    "location": f"report.md:L{line_no}(visible:{kind})",
+                                    "metric_id": mid,
+                                    "reported": val_str,
+                                    "truth": tval,
+                                    "passed": True,
+                                    "reason": reason,
+                                    "excerpt": line.strip()[:120],
+                                })
+                                break
+                            elif best_fail is None:
+                                best_fail = (mid, tval, reason)
+                        if not matched_any and best_fail is not None:
+                            mid, tval, reason = best_fail
+                            rec = {
+                                "location": f"report.md:L{line_no}(visible:{kind})",
+                                "metric_id": mid,
+                                "reported": val_str,
+                                "truth": tval,
+                                "passed": False,
+                                "issue": "visible_prose_mismatch",
+                                "reason": reason,
+                                "excerpt": line.strip()[:120],
+                            }
+                            checks.append(rec)
+                            mismatches.append(rec)
+                    else:
+                        uncovered_visible_numbers.append({
+                            "location": f"report.md:L{line_no}",
+                            "kind": kind,
+                            "token": val_str,
+                            "excerpt": line.strip()[:120],
+                        })
+
+            # Also locate bare unmarked numbers if the entire report has no markers & no backfill manifest
+            if not marker_lines and not manifest_verified_texts:
+                for bare in re.finditer(r"(?<![A-Za-z0-9_.\-])([+-]?\d+(?:\.\d+)?)(?![A-Za-z0-9_.\-])", line):
+                    tok = bare.group(1)
+                    if not any(u["location"] == f"report.md:L{line_no}" and u["token"] == tok for u in uncovered_visible_numbers):
+                        uncovered_visible_numbers.append({
+                            "location": f"report.md:L{line_no}",
+                            "kind": "bare_number",
+                            "token": tok,
+                            "excerpt": line.strip()[:120],
+                        })
+
+    # 4. Reconcile result.json metrics / key_metrics
     if isinstance(result_data, dict):
         for key_container in ("metrics", "key_metrics"):
             sub = result_data.get(key_container)
             if isinstance(sub, dict):
                 for mid, rval in sub.items():
                     if mid in metrics:
-                        ok, reason = values_match(rval, metrics[mid], rtol=rtol, atol=atol)
-                        rec = {"location": f"result.json.{key_container}", "metric_id": mid, "reported": rval, "truth": metrics[mid], "passed": ok, "reason": reason}
+                        ok, reason = values_match(rval, metrics[mid], rtol=rtol, atol=atol, metric_id=mid)
+                        rec = {
+                            "location": f"result.json.{key_container}",
+                            "metric_id": mid,
+                            "reported": rval,
+                            "truth": metrics[mid],
+                            "passed": ok,
+                            "reason": reason,
+                        }
+                        checks.append(rec)
+                        if not ok:
+                            mismatches.append(rec)
+
+    # 5. Reconcile structured question/claims ledger (if passed or inside result_data["questions"])
+    claim_list = claims if claims is not None else (
+        result_data.get("questions") if isinstance(result_data, dict) and isinstance(result_data.get("questions"), list) else []
+    )
+    for cl in claim_list:
+        if not isinstance(cl, dict):
+            continue
+        qid = str(cl.get("question_id") or "unknown_q")
+        st = str(cl.get("status") or "").lower()
+        if st in ("unanswerable", "failed", "blocked"):
+            if not cl.get("unanswerable_reason") and not cl.get("limits"):
+                mismatches.append({
+                    "location": f"claims.{qid}",
+                    "issue": "missing_unanswerable_reason",
+                    "detail": f"Question '{qid}' has status='{st}' without concrete unanswerable_reason.",
+                })
+            else:
+                checks.append({
+                    "location": f"claims.{qid}",
+                    "metric_id": f"{qid}.status",
+                    "reported": st,
+                    "truth": "honest_unanswerable_with_reason",
+                    "passed": True,
+                    "reason": str(cl.get("unanswerable_reason") or cl.get("limits")),
+                })
+            continue
+
+        # Answered question: check denominator, unrounded estimate, and comparison direction against metrics
+        if "primary_n_metric" in cl and "reported_n" in cl:
+            mid = cl["primary_n_metric"]
+            if mid in metrics:
+                ok, reason = values_match(cl["reported_n"], metrics[mid], metric_id=mid)
+                rec = {"location": f"claims.{qid}.n", "metric_id": mid, "reported": cl["reported_n"], "truth": metrics[mid], "passed": ok, "reason": reason}
+                checks.append(rec)
+                if not ok:
+                    mismatches.append(rec)
+        if "primary_estimate_metric" in cl and "unrounded_estimate" in cl:
+            mid = cl["primary_estimate_metric"]
+            if mid in metrics:
+                ok, reason = values_match(cl["unrounded_estimate"], metrics[mid], rtol=rtol, atol=atol, metric_id=mid)
+                rec = {"location": f"claims.{qid}.estimate", "metric_id": mid, "reported": cl["unrounded_estimate"], "truth": metrics[mid], "passed": ok, "reason": reason}
+                checks.append(rec)
+                if not ok:
+                    mismatches.append(rec)
+        if "primary_direction_metric" in cl and "comparison_direction" in cl:
+            mid = cl["primary_direction_metric"]
+            if mid in metrics:
+                ok = str(cl["comparison_direction"]).strip() == str(metrics[mid]).strip()
+                rec = {
+                    "location": f"claims.{qid}.direction",
+                    "metric_id": mid,
+                    "reported": cl["comparison_direction"],
+                    "truth": metrics[mid],
+                    "passed": ok,
+                    "reason": "direction_match" if ok else f"direction_flip (claimed={cl['comparison_direction']!r}, truth={metrics[mid]!r})",
+                }
+                checks.append(rec)
+                if not ok:
+                    mismatches.append(rec)
+
+    # 6. Zero-check honesty: NEVER report verified when report exists, metrics exist, and 0 checks ran!
+    if report_path and report_path.exists() and metrics and len(checks) == 0:
+        coverage_status = "unverified_zero_checks"
+        mismatches.append({
+            "location": "report.md",
+            "issue": "zero_checks_unverified",
+            "detail": (
+                f"report.md produced 0 reconciled checks against {len(metrics)} computed metric(s); "
+                "refusing to report passed=true without verified markers, backfill manifest, or matched visible claims."
+            ),
+            "uncovered_visible_numbers": uncovered_visible_numbers[:15],
+        })
+    elif uncovered_visible_numbers and not any(c["location"].startswith("report.md") for c in checks):
+        coverage_status = "partial_uncovered"
+
+    return {
+        "passed": len(mismatches) == 0,
+        "coverage_status": coverage_status,
+        "checks_count": len(checks),
+        "mismatch_count": len(mismatches),
+        "uncovered_visible_count": len(uncovered_visible_numbers),
+        "uncovered_visible_numbers": uncovered_visible_numbers[:25],
+        "checks": checks,
+        "mismatches": mismatches,
+    }
+
+
+def independent_raw_verification(raw_spec: Dict[str, Any], metrics: Dict[str, Any]) -> Dict[str, Any]:
+    """Independently recompute primary denominators, means, mean_diff, and direction directly from
+    raw CSV or read-only SQLite using Python stdlib only (no reuse of clean_and_audit/stat_analyze).
+    Also detects multi-table JOIN duplicate weighting when sample_unit_col is provided.
+    """
+    checks: List[Dict[str, Any]] = []
+    mismatches: List[Dict[str, Any]] = []
+    specs = raw_spec.get("verifications") if isinstance(raw_spec.get("verifications"), list) else [raw_spec]
+
+    for idx, item in enumerate(specs):
+        name = str(item.get("name") or f"raw_check_{idx + 1}")
+        src_type = str(item.get("source_type") or "csv").lower()
+        rows: List[Dict[str, Any]] = []
+
+        if src_type == "sqlite":
+            db_path = Path(item["db_path"])
+            sql = str(item["sql"])
+            uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True)
+            try:
+                conn.execute("PRAGMA query_only = ON;")
+                cur = conn.execute(sql)
+                cols = [d[0] for d in (cur.description or [])]
+                rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+            finally:
+                conn.close()
+        else:
+            csv_path = Path(item["csv_path"])
+            with csv_path.open("r", encoding=item.get("encoding", "utf-8-sig"), newline="") as f:
+                rows = list(csv.DictReader(f, delimiter=item.get("delimiter", ",")))
+
+        # Optional filter dict {col: value}
+        flt = item.get("filter") or {}
+        if flt:
+            rows = [r for r in rows if all(str(r.get(k, "")).strip() == str(v).strip() for k, v in flt.items())]
+
+        raw_row_count = len(rows)
+        unit_col = item.get("sample_unit_col")
+        distinct_units = len({str(r.get(unit_col)) for r in rows if r.get(unit_col) not in (None, "")}) if unit_col else raw_row_count
+
+        # Flag duplicate weighting if raw rows > distinct sample units
+        if unit_col and distinct_units > 0 and raw_row_count > distinct_units:
+            mismatches.append({
+                "location": f"independent_raw.{name}",
+                "issue": "duplicate_weighting_detected",
+                "detail": (
+                    f"Source returned {raw_row_count} rows for only {distinct_units} distinct '{unit_col}' units; "
+                    "parent-level statistics computed without entity-grain deduplication/pre-aggregation are duplicate-weighted."
+                ),
+                "raw_row_count": raw_row_count,
+                "distinct_sample_units": distinct_units,
+            })
+
+        # Verify denominator metric
+        n_metric = item.get("n_metric_id")
+        if n_metric and n_metric in metrics:
+            expected_n = distinct_units if unit_col else raw_row_count
+            ok, reason = values_match(metrics[n_metric], expected_n, metric_id=n_metric)
+            rec = {
+                "location": f"independent_raw.{name}.n",
+                "metric_id": n_metric,
+                "pipeline_value": metrics[n_metric],
+                "independent_raw_value": expected_n,
+                "passed": ok,
+                "reason": reason,
+            }
+            checks.append(rec)
+            if not ok:
+                mismatches.append(rec)
+
+        # Deduplicate by sample_unit_col (taking first per entity only if unit_col given and no fanout error)
+        target_col = item.get("target_col")
+        group_col = item.get("group_col")
+        if target_col:
+            def _to_float(v: Any) -> Optional[float]:
+                try:
+                    x = float(v)
+                    return x if math.isfinite(x) else None
+                except (TypeError, ValueError):
+                    return None
+
+            vals = [_to_float(r.get(target_col)) for r in rows]
+            vals = [v for v in vals if v is not None]
+            if vals:
+                indep_mean = sum(vals) / len(vals)
+                mean_mid = item.get("mean_metric_id")
+                if mean_mid and mean_mid in metrics:
+                    ok, reason = values_match(metrics[mean_mid], indep_mean, atol=1e-4, rtol=0.0, metric_id=mean_mid)
+                    rec = {
+                        "location": f"independent_raw.{name}.mean",
+                        "metric_id": mean_mid,
+                        "pipeline_value": metrics[mean_mid],
+                        "independent_raw_value": indep_mean,
+                        "passed": ok,
+                        "reason": reason,
+                    }
+                    checks.append(rec)
+                    if not ok:
+                        mismatches.append(rec)
+
+            if group_col:
+                by_g: Dict[str, List[float]] = {}
+                for r in rows:
+                    gv = r.get(group_col)
+                    fv = _to_float(r.get(target_col))
+                    if gv not in (None, "") and fv is not None:
+                        by_g.setdefault(str(gv), []).append(fv)
+                g_names = sorted(by_g.keys())
+                if len(g_names) == 2:
+                    g1, g2 = g_names[0], g_names[1]
+                    indep_diff = (sum(by_g[g1]) / len(by_g[g1])) - (sum(by_g[g2]) / len(by_g[g2]))
+                    indep_dir = f"{g1} > {g2}" if indep_diff > 0 else (f"{g1} < {g2}" if indep_diff < 0 else f"{g1} == {g2}")
+                    diff_mid = item.get("mean_diff_metric_id")
+                    if diff_mid and diff_mid in metrics:
+                        ok, reason = values_match(metrics[diff_mid], indep_diff, atol=1e-4, rtol=0.0, metric_id=diff_mid)
+                        rec = {
+                            "location": f"independent_raw.{name}.mean_diff",
+                            "metric_id": diff_mid,
+                            "pipeline_value": metrics[diff_mid],
+                            "independent_raw_value": indep_diff,
+                            "passed": ok,
+                            "reason": reason,
+                        }
+                        checks.append(rec)
+                        if not ok:
+                            mismatches.append(rec)
+                    dir_mid = item.get("direction_metric_id")
+                    if dir_mid and dir_mid in metrics:
+                        ok = str(metrics[dir_mid]).strip() == indep_dir
+                        rec = {
+                            "location": f"independent_raw.{name}.direction",
+                            "metric_id": dir_mid,
+                            "pipeline_value": metrics[dir_mid],
+                            "independent_raw_value": indep_dir,
+                            "passed": ok,
+                            "reason": "direction_match" if ok else f"direction_flip (pipeline={metrics[dir_mid]!r}, raw={indep_dir!r})",
+                        }
                         checks.append(rec)
                         if not ok:
                             mismatches.append(rec)
@@ -216,27 +815,35 @@ def validate_result_contract(
     output_dir: Path,
     metrics: Dict[str, Any],
     report_path: Optional[Path],
+    metric_collisions: Optional[List[Dict[str, Any]]] = None,
+    raw_verify_spec: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     errors: List[str] = []
     warnings: List[str] = []
 
+    if metric_collisions:
+        for col in metric_collisions:
+            entries_str = ", ".join(f"{e['source']}={e['value']!r}" for e in col["entries"])
+            errors.append(
+                f"Metric key collision for '{col['metric_id']}' ({entries_str}); "
+                "primary and sensitivity metrics must be namespaced separately."
+            )
+
     if not result_path.exists():
-        return {"passed": False, "errors": [f"result.json does not exist at {result_path}"], "warnings": []}
+        return {"passed": False, "errors": errors + [f"result.json does not exist at {result_path}"], "warnings": []}
 
     raw_text = result_path.read_text(encoding="utf-8-sig")
-    # Strict RFC 8259 check: reject bare NaN / Infinity
     try:
         def _reject_const(c: str) -> Any:
             raise ValueError(f"Invalid non-standard JSON constant: {c}")
 
         result_data = json.loads(raw_text, parse_constant=_reject_const)
     except Exception as exc:
-        return {"passed": False, "errors": [f"Strict JSON parse failed: {exc}"], "warnings": []}
+        return {"passed": False, "errors": errors + [f"Strict JSON parse failed: {exc}"], "warnings": []}
 
     if not isinstance(result_data, dict):
-        return {"passed": False, "errors": ["result.json top-level value must be a JSON object"], "warnings": []}
+        return {"passed": False, "errors": errors + ["result.json top-level value must be a JSON object"], "warnings": []}
 
-    # Check case.json contract if provided
     expected_case_id = None
     required_fields: List[str] = ["case_id"]
     if case_json_path and case_json_path.exists():
@@ -269,12 +876,10 @@ def validate_result_contract(
         else:
             errors.append(f"Required output_contract field(s) are null: {null_fields}")
 
-    # Recommended provenance / honesty fields
     for rec_key in ("sources", "uncertainty", "change_records"):
         if rec_key not in result_data or not result_data[rec_key]:
             warnings.append(f"Recommended provenance field '{rec_key}' is missing or empty.")
 
-    # Verify referenced file paths exist on disk
     ref_paths: List[str] = []
     collect_referenced_paths(result_data, output_dir, ref_paths)
     missing_artifacts: List[str] = []
@@ -284,14 +889,24 @@ def validate_result_contract(
         p = Path(rp)
         candidate = p if p.is_absolute() else (output_dir / p)
         if not candidate.exists():
-            # Also try sibling /app/work fallback check only for reporting
             missing_artifacts.append(rp)
     if missing_artifacts:
         warnings.append(f"Referenced file path(s) not found on disk: {missing_artifacts[:10]}")
 
     reconciliation = reconcile_report_and_metrics(report_path, result_data, metrics)
     if not reconciliation["passed"]:
-        errors.append(f"Numeric reconciliation failed with {reconciliation['mismatch_count']} mismatch(es).")
+        errors.append(
+            f"Numeric/coverage reconciliation failed with {reconciliation['mismatch_count']} issue(s) "
+            f"(coverage_status={reconciliation['coverage_status']})."
+        )
+
+    raw_verification = None
+    if raw_verify_spec is not None:
+        raw_verification = independent_raw_verification(raw_verify_spec, metrics)
+        if not raw_verification["passed"]:
+            errors.append(
+                f"Independent raw-record verification failed with {raw_verification['mismatch_count']} issue(s)."
+            )
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -301,9 +916,11 @@ def validate_result_contract(
         "case_id": actual_case_id,
         "expected_case_id": expected_case_id,
         "required_fields_checked": required_fields,
+        "metric_collisions": metric_collisions or [],
         "errors": errors,
         "warnings": warnings,
         "reconciliation": reconciliation,
+        "independent_raw_verification": raw_verification,
     }
 
 
@@ -337,13 +954,14 @@ def emit_reproduce_script(out_path: Path, commands: List[str], raw_snapshots_jso
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Stage 4: SSOT report backfill, reconciliation, and contract validation.")
-    parser.add_argument("--metrics-json", type=Path, action="append", default=[], help="JSON file(s) containing a flat `metrics` dict.")
+    parser = argparse.ArgumentParser(description="Stage 4: Namespaced SSOT report backfill, reconciliation, and contract validation.")
+    parser.add_argument("--metrics-json", type=str, action="append", default=[], help="JSON file(s) containing a flat `metrics` dict (optionally `namespace=path`).")
     parser.add_argument("--report-template", type=Path, default=None, help="Markdown template with {{metric_id}} placeholders.")
     parser.add_argument("--report-out", type=Path, default=None, help="Output path for rendered report.md.")
-    parser.add_argument("--reconcile-report", type=Path, default=None, help="Existing report.md to check for numeric drift.")
+    parser.add_argument("--reconcile-report", type=Path, default=None, help="Existing report.md to check for numeric drift and visible coverage.")
     parser.add_argument("--result-json", type=Path, default=None, help="Path to /app/output/result.json to validate.")
     parser.add_argument("--case-json", type=Path, default=None, help="Path to /input/case.json with output_contract.")
+    parser.add_argument("--raw-verify-spec", type=Path, default=None, help="Optional JSON spec for independent raw CSV/SQLite verification.")
     parser.add_argument("--output-dir", type=Path, default=Path("/app/output"), help="Output directory for validation & manifest files.")
     parser.add_argument("--commands-json", type=Path, default=None, help="JSON list of shell commands to emit into reproduce.sh.")
     parser.add_argument("--raw-snapshots", type=Path, default=None, help="Optional raw_snapshots.json to embed checksums in reproduce.sh.")
@@ -351,9 +969,13 @@ def main() -> int:
     args = parser.parse_args()
 
     ensure_dir(args.output_dir)
-    metrics, metric_sources, source_files = load_merged_metrics(args.metrics_json)
-    summary: Dict[str, Any] = {"status": "ok", "metrics_loaded": len(metrics)}
-    exit_code = 0
+    metrics, metric_sources, source_files, collisions = load_merged_metrics_with_collisions(args.metrics_json)
+    summary: Dict[str, Any] = {
+        "status": "ok" if not collisions else "collision_error",
+        "metrics_loaded": len(metrics),
+        "metric_collisions": collisions,
+    }
+    exit_code = 2 if collisions else 0
 
     if args.report_template and args.report_out:
         bf = render_ssot_report(args.report_template, args.report_out, metrics, metric_sources, source_files)
@@ -371,9 +993,19 @@ def main() -> int:
         emit_reproduce_script(args.reproduce_out, [str(c) for c in cmds], args.raw_snapshots)
         summary["reproduce_script"] = str(args.reproduce_out)
 
+    raw_spec = read_json(args.raw_verify_spec) if (args.raw_verify_spec and args.raw_verify_spec.exists()) else None
+
     target_report = args.reconcile_report or args.report_out
     if args.result_json:
-        val = validate_result_contract(args.result_json, args.case_json, args.output_dir, metrics, target_report)
+        val = validate_result_contract(
+            args.result_json,
+            args.case_json,
+            args.output_dir,
+            metrics,
+            target_report,
+            metric_collisions=collisions,
+            raw_verify_spec=raw_spec,
+        )
         write_json(args.output_dir / "validation_report.json", val)
         summary["validation_passed"] = val["passed"]
         summary["validation_errors"] = val["errors"]
@@ -382,6 +1014,10 @@ def main() -> int:
             exit_code = 2
     elif target_report and target_report.exists():
         rec = reconcile_report_and_metrics(target_report, None, metrics)
+        if collisions:
+            rec["passed"] = False
+            rec["mismatches"].append({"location": "metrics_merge", "issue": "metric_collision", "collisions": collisions})
+            rec["mismatch_count"] = len(rec["mismatches"])
         write_json(args.output_dir / "reconciliation_report.json", rec)
         summary["reconciliation_passed"] = rec["passed"]
         summary["reconciliation_mismatches"] = rec["mismatches"]

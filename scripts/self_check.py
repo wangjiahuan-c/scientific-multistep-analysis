@@ -428,6 +428,110 @@ def test_10_drift_and_contract_detection(tmp: Path) -> Dict[str, Any]:
     return {"passed": True}
 
 
+def test_11_namespace_isolation_tolerance_and_visible_reconcile(tmp: Path) -> Dict[str, Any]:
+    import report_and_validate as rv
+
+    f1 = tmp / "t11_primary.json"
+    f2 = tmp / "t11_sens.json"
+    write_json(f1, {"metrics": {"n": 30, "mean": 9.0, "p": 0.0504}})
+    write_json(f2, {"metrics": {"n": 27, "mean": 8.2, "p": 0.0496}})
+    collided = False
+    try:
+        rv.load_merged_metrics([f1, f2])
+    except rv.MetricCollisionError:
+        collided = True
+    assert collided, "Must raise MetricCollisionError on colliding bare keys!"
+
+    m12, _, _ = rv.load_merged_metrics([f"primary={f1}", f"sensitivity={f2}"])
+    m21, _, _ = rv.load_merged_metrics([f"sensitivity={f2}", f"primary={f1}"])
+    assert m12 == m21 and m12["primary.n"] == 30 and m12["sensitivity.n"] == 27
+
+    assert not rv.values_match(999, 1000, metric_id="primary.n")[0]
+    assert not rv.values_match(0.0496, 0.0504, metric_id="primary.p")[0]
+    assert not rv.values_match(-1.2, 1.2, metric_id="primary.mean_diff")[0]
+
+    bad_rep = tmp / "t11_unmarked.md"
+    bad_rep.write_text("主分析样本量 n=300、均值 999 mg。\n", encoding="utf-8")
+    rec_bad = rv.reconcile_report_and_metrics(bad_rep, None, {"primary.n": 30, "primary.mean": 9.0})
+    assert not rec_bad["passed"] and rec_bad["mismatch_count"] >= 2
+
+    zero_rep = tmp / "t11_zero.md"
+    zero_rep.write_text("Observed 300 units overall.\n", encoding="utf-8")
+    rec_zero = rv.reconcile_report_and_metrics(zero_rep, None, {"primary.n": 30})
+    assert not rec_zero["passed"] and rec_zero["coverage_status"] == "unverified_zero_checks"
+    return {"passed": True}
+
+
+def test_12_sqlite_join_duplicate_weighting(tmp: Path) -> Dict[str, Any]:
+    import report_and_validate as rv
+
+    db_p = tmp / "t12_join.db"
+    conn = sqlite3.connect(db_p)
+    conn.executescript(
+        "CREATE TABLE subjects (subject_id TEXT PRIMARY KEY, grp TEXT, val REAL);"
+        "CREATE TABLE logs (log_id INTEGER PRIMARY KEY, subject_id TEXT);"
+        "INSERT INTO subjects VALUES ('S1','A',10),('S2','A',20),('S3','B',15),('S4','B',15);"
+        "INSERT INTO logs VALUES (1,'S1'),(2,'S2'),(3,'S2'),(4,'S2'),(5,'S3'),(6,'S4');"
+    )
+    conn.close()
+    qj = tmp / "t12_q.json"
+    write_json(qj, [
+        {"name": "naive_join", "sample_unit_col": "subject_id", "sql": "SELECT s.subject_id, s.grp, s.val FROM subjects s JOIN logs l ON s.subject_id=l.subject_id;"},
+        {"name": "entity_grain", "sample_unit_col": "subject_id", "sql": "SELECT s.subject_id, s.grp, s.val, COUNT(l.log_id) AS n_logs FROM subjects s LEFT JOIN logs l ON s.subject_id=l.subject_id GROUP BY s.subject_id, s.grp, s.val;"},
+    ])
+    out = tmp / "t12_out"
+    rc, _, se = run_script("sqlite_audit.py", ["--db", str(db_p), "--out-dir", str(out), "--queries-json", str(qj)])
+    assert rc == 0, se
+    sq = read_json(out / "sqlite_audit.json")
+    assert any(a["category"] == "sqlite_join_fanout_duplicate_weighting" for a in sq["anomalies"])
+    raw_chk = rv.independent_raw_verification({
+        "name": "join_chk", "source_type": "sqlite", "db_path": str(db_p),
+        "sql": "SELECT s.subject_id, s.val FROM subjects s JOIN logs l ON s.subject_id=l.subject_id",
+        "sample_unit_col": "subject_id", "target_col": "val", "n_metric_id": "primary.n",
+    }, {"primary.n": 6})
+    assert not raw_chk["passed"]
+    return {"passed": True}
+
+
+def test_13_partial_query_failure_preservation(tmp: Path) -> Dict[str, Any]:
+    db_p = tmp / "t13_partial.db"
+    conn = sqlite3.connect(db_p)
+    conn.executescript("CREATE TABLE items (id TEXT, grp TEXT, y REAL); INSERT INTO items VALUES ('1','A',10),('2','A',12),('3','B',20),('4','B',22);")
+    conn.close()
+    qj = tmp / "t13_q.json"
+    write_json(qj, [
+        {"name": "q1_ok", "question_id": "Q1", "sql": "SELECT * FROM items;"},
+        {"name": "q2_fail", "question_id": "Q2", "sql": "SELECT * FROM nonexistent_table;"},
+    ])
+    out = tmp / "t13_out"
+    rc, _, se = run_script("sqlite_audit.py", ["--db", str(db_p), "--out-dir", str(out), "--queries-json", str(qj)])
+    assert rc == 0, se
+    assert read_json(out / "sqlite_audit.json")["status"] == "partial_with_query_errors"
+    rc2, _, se2 = run_script("stat_analyze.py", ["--input", str(out / "query_q1_ok.csv"), "--out-dir", str(out), "--group-col", "grp", "--targets", "y", "--namespace", "primary"])
+    assert rc2 == 0, se2
+    st = read_json(out / "stats_results.json")
+    rep = out / "report.md"
+    rep.write_text(f"Q1 n={st['metrics']['primary.n']} <!-- metric:primary.n={st['metrics']['primary.n']} -->\nQ2 failed: missing table.\n", encoding="utf-8")
+    case_p = tmp / "t13_case.json"
+    write_json(case_p, {"case_id": "t13", "output_contract": {"required_fields": ["case_id", "status", "limits", "questions"]}})
+    res_p = out / "result.json"
+    write_json(res_p, {
+        "case_id": "t13", "status": "partial", "limits": ["Q2 table missing"], "sources": ["t13_partial.db"],
+        "uncertainty": ["Q2 missing"], "change_records": ["Retained Q1"],
+        "key_metrics": {"primary.n": st["metrics"]["primary.n"]},
+        "questions": [
+            {"question_id": "Q1", "status": "answered", "primary_n_metric": "primary.n", "reported_n": 4},
+            {"question_id": "Q2", "status": "unanswerable", "unanswerable_reason": "missing table"},
+        ],
+    })
+    rc3, so3, se3 = run_script("report_and_validate.py", [
+        "--metrics-json", str(out / "stats_results.json"), "--reconcile-report", str(rep),
+        "--result-json", str(res_p), "--case-json", str(case_p), "--output-dir", str(out),
+    ])
+    assert rc3 == 0, f"{so3}\n{se3}"
+    return {"passed": True}
+
+
 def main() -> int:
     results: List[Dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="sci_skill_selfcheck_") as td:
@@ -452,6 +556,12 @@ def main() -> int:
         results.append({"test": "9_strict_json_nan_guard", "passed": True})
         test_10_drift_and_contract_detection(tmp)
         results.append({"test": "10_drift_and_contract_detection", "passed": True})
+        test_11_namespace_isolation_tolerance_and_visible_reconcile(tmp)
+        results.append({"test": "11_namespace_isolation_tolerance_and_visible_reconcile", "passed": True})
+        test_12_sqlite_join_duplicate_weighting(tmp)
+        results.append({"test": "12_sqlite_join_duplicate_weighting", "passed": True})
+        test_13_partial_query_failure_preservation(tmp)
+        results.append({"test": "13_partial_query_failure_preservation", "passed": True})
 
     summary = {
         "status": "ALL_PASSED",

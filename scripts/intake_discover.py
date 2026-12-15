@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -268,6 +269,60 @@ def profile_sqlite_quick(path: Path, anomalies: List[Dict[str, Any]]) -> Dict[st
     return info
 
 
+def extract_question_index(case_data: Any, task_text: Optional[str], contract_info: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Build a concise per-question workorder index from actual case.json and task.md only."""
+    questions: List[Dict[str, Any]] = []
+    seen_texts: set[str] = set()
+
+    def _add(qid: str, qtext: str, source: str, extra: Optional[Dict[str, Any]] = None) -> None:
+        cleaned = " ".join(str(qtext).strip().split())
+        if not cleaned or cleaned.lower() in seen_texts:
+            return
+        seen_texts.add(cleaned.lower())
+        entry: Dict[str, Any] = {
+            "question_id": qid,
+            "question": cleaned,
+            "source": source,
+            "sample_unit": (extra or {}).get("sample_unit"),
+            "filter": (extra or {}).get("filter"),
+            "comparison_direction": (extra or {}).get("comparison_direction"),
+            "required_deliverable": (extra or {}).get("required_deliverable"),
+            "status": "pending",
+        }
+        questions.append(entry)
+
+    if isinstance(case_data, dict):
+        for key in ("questions", "tasks", "subtasks", "objectives", "research_questions"):
+            items = case_data.get(key)
+            if isinstance(items, list):
+                for idx, item in enumerate(items, start=1):
+                    if isinstance(item, str):
+                        _add(f"Q{len(questions) + 1}", item, f"case.json.{key}[{idx - 1}]")
+                    elif isinstance(item, dict):
+                        qid = str(item.get("id") or item.get("question_id") or f"Q{len(questions) + 1}")
+                        qtxt = item.get("question") or item.get("prompt") or item.get("description") or item.get("task") or ""
+                        _add(qid, str(qtxt), f"case.json.{key}[{idx - 1}]", extra=item)
+
+    if not questions and task_text:
+        for line in task_text.splitlines():
+            m = re.match(r"^\s*(?:Q?\d+[\.\)、:]|\-|\*)\s+(.+)$", line)
+            if m:
+                cand = m.group(1).strip()
+                if len(cand) >= 8 and any(tok in cand.lower() for tok in ("?", "？", "compare", "compar", "test", "analy", "estimat", "comput", "calculat", "query", "查询", "比较", "检验", "计算", "分析", "评估", "回归", "相关")):
+                    _add(f"Q{len(questions) + 1}", cand, "task.md")
+                    if len(questions) >= 12:
+                        break
+
+    if not questions and contract_info.get("required_fields"):
+        _add(
+            "Q1",
+            f"Deliver required output_contract fields: {', '.join(contract_info['required_fields'])}",
+            "case.json.output_contract",
+            extra={"required_deliverable": contract_info["required_fields"]},
+        )
+    return questions
+
+
 def build_early_checkpoint(contract_info: Dict[str, Any], intake_manifest_path: Path, anomalies: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Create an honest initial result.json containing all contract keys so partial state is preserved early."""
     checkpoint: Dict[str, Any] = {}
@@ -398,10 +453,24 @@ def main() -> int:
         )
 
     contract_info = extract_contract_fields(case_data)
+    task_md_full: Optional[str] = None
     task_md_preview: Optional[str] = None
     if task_md_path is not None:
         text, enc, notes = detect_encoding_and_read_text(task_md_path)
+        task_md_full = text
         task_md_preview = text[:2000]
+
+    question_index = extract_question_index(case_data, task_md_full, contract_info)
+    write_json(
+        args.work_dir / "question_index.json",
+        {
+            "schema_version": SCHEMA_VERSION,
+            "generated_at_utc": utc_now_iso(),
+            "case_id": contract_info.get("case_id"),
+            "question_count": len(question_index),
+            "questions": question_index,
+        },
+    )
 
     manifest_path = args.work_dir / "intake_manifest.json"
     manifest = {
@@ -414,6 +483,8 @@ def main() -> int:
         "task_md_path": str(task_md_path.resolve()) if task_md_path else None,
         "data_dictionary_paths": [str(p.resolve()) for p in data_dict_paths],
         "contract": contract_info,
+        "question_index_path": str((args.work_dir / "question_index.json").resolve()),
+        "question_count": len(question_index),
         "task_md_preview": task_md_preview,
         "file_inventory": inventory,
         "tabular_profiles": tabular_profiles,

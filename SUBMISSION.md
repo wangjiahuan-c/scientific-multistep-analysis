@@ -1,5 +1,7 @@
 # 参赛作品说明：`scientific-multistep-analysis`（科研多步骤数据分析 Skill）
 
+- **GitHub 公开仓库**：https://github.com/wangjiahuan-c/scientific-multistep-analysis （免登录可公开访问，根目录含完整 `SKILL.md`、`SUBMISSION.md`、`scripts/`、`references/`、`templates/`、`examples/`）
+
 ## 一、好任务：解决什么真实问题，为什么值得做
 
 在真实科研场景中，研究者交付给 Agent 的往往不是单步干净的编程题，而是原始实验表格、多表 SQLite 数据库、数据字典和一句复合分析需求：“先核对字段、清洗缺失值/重复行/异常值，再比较组间差异或拟合回归，出图并写一份能直接放进组会或论文补充材料的分析报告。”
@@ -44,29 +46,25 @@
 
 ---
 
-## 三、好效果：实测自检、多形态压测与相对基础 Agent 的改进依据
+## 三、好效果：实测自检、同输入 A/B 对照与确定性改进依据
 
-> **诚实声明**：官方 3 个固定评测案例及基础 Agent/Skill Agent 正式对照得分由平台评测环境统一运行生成，本说明**不编造任何平台评测分数**，仅报告本地可复跑的合成测试与故障注入实测结果，以及方法论层面的确定性机制对照。
+> **诚实声明**：官方 3 个固定评测案例及基础 Agent/Skill Agent 正式对照得分由平台评测环境统一运行生成，本说明**不编造任何平台评测分数或未实测的基线数据**，仅报告本地可复跑的同输入 A/B 对照与 13 项自检实测结果。
 
-### 1. 相对基础 Agent 的确定性增益机制
+### 1. 相对历史高分版 A（#159642）的核心修复与同输入 A/B 对照
 
-| 常见失败维度 | 无 Skill 基础 Agent 典型风险 | 加载本 Skill 后的确定性保障 |
+| 同输入验证场景 | 旧版 A（#159642） | 候选版 B（当前提交） |
 |---|---|---|
-| **清洗可核验性** | 即兴写 pandas 清洗代码，静默丢行或未记录规则 | 声明式 `cleaning_rules.json` + 逐步行数/分布对比 + `raw_row_id` 级异常账本 |
-| **SQLite 安全性** | 直接 `sqlite3.connect(db)` 读写混合，忽略列内混入文本或孤立外键 | `?mode=ro` + `PRAGMA query_only=ON` + 写 SQL 拦截 + `typeof(col)` & `foreign_key_check` |
-| **统计前提严谨度** | 跳过正态/齐性检验直接报单一 p 值，漏多重比较校正 | 组内 Shapiro-Wilk + Brown-Forsythe Levene 自动路由主检验 + 敏感性对照 + Holm/BH-FDR |
-| **报告与数据同源** | LLM 口述或手抄数字进入 Markdown/JSON 引发口径漂移 | `{{metric_id}}` 自动回填 + `report_and_validate.py` 数值对账与 `output_contract` 机械闸门 |
-| **预算与鲁棒性** | 从零手写绘图/校验易耗尽 64 步预算或因 `NaN`/空表/编码报错中断 | 预置测试过的 6 个 CLI 引擎，6–10 步即可跑完主链；Stage 0 早检查点防中途失联 |
+| **主分析 30 行 + 敏感性 27 行合并与调换文件顺序** | `load_merged_metrics` 后读覆盖前读；调换文件顺序主结论从 `n=27` 变成 `n=30` | 未命名冲突直接抛 `MetricCollisionError` 拒绝覆盖；显式 `primary.*` / `sensitivity.*` 命名后调换文件顺序报告 **逐字节一致** |
+| **正文未写隐藏标记但数字错误（`n=300、均值 999 mg` vs 真值 `30 / 9`）与数值容差** | `reconcile_report_and_metrics` 返回 `passed=true, checks_count=0`；默认 `rtol=1e-3, atol=1e-3` 将 `999` 与 `1000`、`0.0496` 与 `0.0504` 判为相符 | 零核对拒绝报 `passed=true`（标 `unverified_zero_checks`）；正文可见数字扫描直接定位 `n=300` 与 `均值 999`；整数精确比（`999 != 1000`）、显示精度与未舍入方向/显著性阈值守卫拦截 `0.0496 != 0.0504` 与方向翻转 |
+| **多表 SQLite JOIN 重复计权**（10 个受试者连明细表膨胀为 14 行，高值个体重复 5 次） | 无多表连接重复计权检测，直接对连接行求均值造成偏移 | `sqlite_audit.py` 自动捕获 `sqlite_join_fanout_duplicate_weighting`（14 行 vs 10 个唯一受试者，1.4× 膨胀）；`independent_raw_verification` 从原库独立复算拦截重复计权，实体粒度聚合查询零误报通过 |
+| **单条 SQL 查询失败但其余问题可完成** | 缺少工单问题索引与分题回答/不可答契约核验 | `intake_discover.py` 生成 `question_index.json`；Q2 失败后保留 Q1 完整清洗/统计/报告，`result.json`（`status="partial"` + 具体 `unanswerable_reason`）通过 Stage 4 机械校验 |
 
-### 2. 本地可复跑实测验证结果（均可通过 `scripts/self_check.py` 独立复现）
+### 2. 本地可复跑实测验证结果（可通过 `python3 scripts/self_check.py` 独立复现）
 
-在 Python 3.13（`numpy 2.5.5`, `pandas 3.1.2`, `scipy 1.18.1`, `matplotlib 3.11.2`, `sqlite3 3.53.1`）下实测：
+在 Python 3.12（`numpy 2.5.5`, `pandas 3.1.2`, `scipy 1.18.1`, `matplotlib 3.11.2`）下实测：
 
-1. **10 项端到端与故障注入自检全部通过（`10/10 ALL_PASSED`）**：
-   - `1_end_to_end_minimal_case`：在合成催化实验案例（`examples/minimal_case/`，25 行 CSV + 2 表 SQLite）上完整跑通 Stage 0 → 1b → 1 → 2 → 3 → 4，精准捕获表头尾部空格、1 行完全重复、1 处 `N/A`、1 处类型转换失败（`approx_82`）、1 处极端异常值（`98.5%`）、SQLite `REAL` 列混入 TEXT 及孤立外键；因异常值破坏组内正态性自动切换至 Kruskal-Wallis（$p = 0.00519$），生成 4 张通过非空白校验的 200-DPI PNG、`report.md`、`reproduce.sh` 与通过校验的 `result.json`。
-   - `2_repeat_run_determinism`：两次独立重复运行产出**完全一致**的 `cleaned_data.csv` SHA-256 与全部统计指标。
-   - `3–9 异常边界注入`：0 字节空 CSV、必需列/分组列/目标列缺失、GB18030 编码 + 分号分隔、混合类型逐行记录、零方差/除零保护、SQLite 拦截 `DELETE` 写语句与捕获错误 SQL 语法、严格 JSON 过滤/拒收 `NaN`/`Infinity` 均安全通过、零未捕获崩溃。
-   - `10_drift_and_contract_detection`：人为注入报告数字漂移（`99.9` vs 真值 `70.5`）与缺失契约字段后，`report_and_validate.py` 准确返回退出码 `2` 并定位全部 2 处数值失配与缺失字段。
-2. **多数据形态与规模压测实测耗时**：
-   - **1,050 行 × 9 列连续回归形态**（含偏态特征与 20 行完全重复）：清洗 + OLS 回归 + 双重敏感性分析 + 回归/相关性双图验证，端到端耗时 **4.15 秒**。
-   - **180 行 × 13 列宽表 + SQLite 形态**（特征量纲跨度 **2,893.89 倍** + 异方差 3 组）：SQLite 导出 + 清洗 + 自动识别量纲跨度预警 + 自动检出 Levene $p = 5.75 \times 10^{-10}$ 并切换 **Welch ANOVA** + 组间图/分布网格验证，端到端耗时 **4.47 秒**。
+1. **13 项端到端、故障注入与防串用自检全部通过（`13/13 ALL_PASSED`）**：
+   - `1–10` 原有全套测试（端到端最小案例、重复运行确定性、空 CSV、缺失列、GB18030 分号编码、混合类型转换、零方差除零、SQLite 只读防写、严格 JSON `NaN` 拦截、漂移与契约检测）全部保持通过（零退步）。
+   - `11_namespace_isolation_tolerance_and_visible_reconcile`：验证冲突拒绝、命名空间调序不变、`999!=1000`、`0.0496!=0.0504`、方向翻转、无标记错误正文定位及零核对诚实拒绝。
+   - `12_sqlite_join_duplicate_weighting`：验证多表 JOIN 重复计权（14 行 vs 10 个唯一主体）检出与独立原始库核验。
+   - `13_partial_query_failure_preservation`：验证一条 SQL 失败时保留已回答问题结果与诚实 `partial` 交付通过校验。
