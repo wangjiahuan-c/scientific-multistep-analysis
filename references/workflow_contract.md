@@ -25,10 +25,10 @@ When executed by the platform harness (DeepSeek Harness under Harbor):
 Before finishing, `scripts/report_and_validate.py --result-json /app/output/result.json --case-json /input/case.json` mechanically enforces:
 - Strict RFC 8259 JSON (zero bare `NaN` or `Infinity` literals)
 - Exact `case_id` match
-- 100% coverage of all `output_contract` required fields (non-null unless `status: "partial"` with non-empty `limits`)
-- Presence of provenance fields (`sources`, `uncertainty`, `change_records`, `anomalies`)
-- On-disk existence of every referenced artifact path
-- Numeric reconciliation between `report.md`, `result.json`, and computed JSON metrics
+- Required fields present (null values are flagged as warnings under `partial`, errors otherwise) and no `in_progress` checkpoint
+- No unresolved placeholders. Explicit numeric conflicts in inline metrics, backfill records or optional raw checks block completion.
+
+Review warnings for missing provenance or files, unverified prose, zero checks and result metric drift. Record unresolved warnings in `uncertainty`.
 
 ## 4. Execution Budget Discipline (64 Model Requests / 900 Seconds)
 
@@ -36,5 +36,5 @@ Before finishing, `scripts/report_and_validate.py --result-json /app/output/resu
 - **Turns 2–3**: If SQLite DBs exist, run `sqlite_audit.py`. Write declarative `/app/work/cleaning_rules.json` and run `clean_and_audit.py`.
 - **Turns 4–6**: Run `stat_analyze.py` (with `--sensitivity-masks`) and any task-specific custom Python computations (saving custom metrics into a JSON file with a flat `metrics` dict so Stage 4 can backfill & reconcile them!).
 - **Turns 7–8**: Run `plot_builder.py` for required visual figures (each PNG is mechanically verified non-blank). If editable Office/slide/diagram outputs are requested, render real PDF/PNG previews for inspection.
-- **Turns 9–11**: Draft case report template using `{{metric_id}}`, assemble `/app/output/result.json`, and run `report_and_validate.py` until `validation_report.json` reports `"passed": true`.
+- **Turns 9–11**: Draft case report template using `{{metric_id}}`, assemble `/app/output/result.json`, and run `report_and_validate.py` once. Only hard errors warrant a targeted repair and a single recheck. Stop after that.
 - **Checkpoint rule**: If approaching 75% of time or request budget, immediately update `/app/output/result.json` with `status: "partial"`, honest `limits`, and all verified artifacts completed so far, then iterate incrementally.

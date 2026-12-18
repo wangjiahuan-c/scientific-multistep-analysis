@@ -16,7 +16,7 @@
 ## 3. Statistical Analysis & Assumption Verification
 
 - Descriptive statistics (mean, SD, 95% CI, median, IQR, skewness, kurtosis) are stored in `stats_results.json`.
-- Every inferential test verified normality (Shapiro-Wilk / D'Agostino-Pearson) and variance homogeneity (median-centered Levene / Brown-Forsythe) prior to selecting parametric vs. non-parametric primary tests, with paired sensitivity checks and multiple-testing corrections (Holm-Bonferroni and Benjamini-Hochberg FDR).
+- For group comparisons, report the assumption checks and multiple-testing corrections actually performed. For regression, describe the available model diagnostics and limitations.
 
 *(Append case-specific findings tables and narrative interpretations bound to computed metric IDs before running `report_and_validate.py`.)*
 

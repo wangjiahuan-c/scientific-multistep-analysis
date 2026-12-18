@@ -59,7 +59,7 @@ A modular, auditable, pure UTF-8 Agent Skill for end-to-end scientific tabular a
 | `scripts/stat_analyze.py` | Stage 2 assumption-checked statistical engine, sensitivity reruns, and Metric-ID registry |
 | `scripts/plot_builder.py` | Stage 3 anti-distortion chart builder with mechanical PNG verification |
 | `scripts/report_and_validate.py` | Stage 4 SSOT report backfill, number reconciliation, contract validator, and `reproduce.sh` generator |
-| `scripts/self_check.py` | 10-test automated verification & fault-injection suite |
+| `scripts/self_check.py` | 13-test automated verification & fault-injection suite |
 | `references/*.md` | Progressive-disclosure reference guides (`workflow_contract`, `cleaning_rules_schema`, `statistical_decision_guide`, `visualization_standards`, `failure_recovery_playbook`) |
 | `templates/*` | Starter `cleaning_rules.template.json`, `report.template.md`, `result_envelope.template.json` |
 | `examples/minimal_case/*` | Self-contained synthetic illustrative example (`example-catalyst-001`) + UTF-8 SQL seed script |
@@ -83,7 +83,7 @@ pip install numpy pandas scipy matplotlib
 
 ## 4. Verification & Self-Check
 
-Run the bundled 10-test end-to-end and fault-injection suite from the Skill root:
+Run the bundled 13-test end-to-end and fault-injection suite from the Skill root:
 
 ```bash
 python3 scripts/self_check.py
@@ -99,7 +99,10 @@ The suite executes in an isolated temporary directory without modifying any Skil
 7. Constant / zero-variance column & division-by-zero protection
 8. Read-only SQLite write-blocking (`DELETE` rejected), bad SQL capture, `typeof()` mismatch, and `PRAGMA foreign_key_check`
 9. Strict JSON guard (`NaN`/`Infinity` sanitized on write, rejected on validation)
-10. SSOT numeric drift detection & missing `output_contract` field rejection (exit code `2`)
+10. Explicit numeric drift and missing required fields (exit code `2`)
+11. Metric conflicts, order invariance, prose and zero-check warnings
+12. JOIN fan-out at declared grain and independent raw counts
+13. Partial delivery after a failed query
 
 ---
 

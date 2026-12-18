@@ -130,7 +130,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Stage 1: Declarative schema alignment & auditable cleaning.")
     parser.add_argument("--input", type=Path, required=True, help="Raw tabular input file (CSV/TSV/JSON/Excel).")
     parser.add_argument("--out-dir", type=Path, required=True, help="Output directory for cleaned CSV and audit logs.")
-    parser.add_argument("--rules", type=Path, default=None, help="Path to cleaning_rules.json (optional; defaults to safe flag_only audit).")
+    parser.add_argument("--rules", type=Path, default=None, help='Optional cleaning_rules.json (default: flag_only). Add "missing_codes": [-999, "ND"] for extra missing tokens across all columns. Zero is valid by default.')
     parser.add_argument("--delimiter", type=str, default=None, help="Optional explicit CSV delimiter.")
     parser.add_argument("--add-audit-columns", action="store_true", help="Append _raw_row_id, _is_exact_dup, _is_outlier_any to cleaned CSV.")
     args = parser.parse_args()
@@ -275,13 +275,15 @@ def main() -> int:
     )
 
     # Trim string whitespace and standardize missing tokens to pd.NA
+    codes = rules.get("missing_codes", [])
+    missing_codes = {str(code).strip() for code in codes} if isinstance(codes, list) else set()
     data_cols = [c for c in df.columns if c != "_raw_row_id"]
     missing_counts_raw: Dict[str, int] = {}
     for c in data_cols:
         cleaned_vals = []
         miss_cnt = 0
         for v in df[c].tolist():
-            if is_missing_token(v):
+            if is_missing_token(v) or (missing_codes and str(v).strip() in missing_codes):
                 cleaned_vals.append(np.nan)
                 miss_cnt += 1
             else:

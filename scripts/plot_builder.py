@@ -194,9 +194,11 @@ def plot_corr_heatmap(df: pd.DataFrame, cols: Optional[List[str]], method: str, 
     }
 
 
-def plot_scatter_reg(df: pd.DataFrame, x_col: str, y_col: str, out_png: Path, data_sha: str, title: Optional[str]) -> Dict[str, Any]:
+def plot_scatter_reg(df: pd.DataFrame, x_col: str, y_col: str, out_png: Path, data_sha: str, title: Optional[str],
+                     x_unit: Optional[str] = None, y_unit: Optional[str] = None) -> Dict[str, Any]:
     from scipy import stats
 
+    y_suffix = f" ({y_unit})" if y_unit else ""
     sub = pd.DataFrame({"x": pd.to_numeric(df[x_col], errors="coerce"), "y": pd.to_numeric(df[y_col], errors="coerce")}).dropna()
     x = sub["x"].to_numpy(dtype=float)
     y = sub["y"].to_numpy(dtype=float)
@@ -226,14 +228,14 @@ def plot_scatter_reg(df: pd.DataFrame, x_col: str, y_col: str, out_png: Path, da
         ax2.scatter(y_hat, resid, s=20, alpha=0.68, color=PALETTE[2], edgecolors="white", linewidths=0.35)
         ax2.axhline(0.0, color="#333333", linestyle="--", linewidth=1.2)
         ax2.set_title("Residual Diagnostic (Residuals vs Fitted)", fontweight="bold")
-        ax2.set_xlabel(f"Fitted {y_col}")
-        ax2.set_ylabel("Residual (Observed - Fitted)")
+        ax2.set_xlabel(f"Fitted {y_col}{y_suffix}")
+        ax2.set_ylabel(f"Residual (Observed - Fitted){y_suffix}")
     else:
         ax2.text(0.5, 0.5, "Insufficient variance for OLS fit", ha="center", va="center", transform=ax2.transAxes)
 
     ax1.set_title(title or f"{y_col} vs {x_col}", fontweight="bold")
-    ax1.set_xlabel(x_col)
-    ax1.set_ylabel(y_col)
+    ax1.set_xlabel(f"{x_col} ({x_unit})" if x_unit else x_col)
+    ax1.set_ylabel(f"{y_col}{y_suffix}")
     ax1.legend(frameon=True, fontsize=8.5)
     for ax in (ax1, ax2):
         ax.spines["top"].set_visible(False)
@@ -335,6 +337,7 @@ def main() -> int:
     parser.add_argument("--cols", type=str, default=None, help="Comma-separated columns for corr_heatmap or dist_grid.")
     parser.add_argument("--corr-method", type=str, default="spearman", choices=["spearman", "pearson", "kendall"])
     parser.add_argument("--title", type=str, default=None, help="Custom figure title.")
+    parser.add_argument("--x-unit", type=str, default=None, help="Optional x-axis unit for scatter_reg.")
     parser.add_argument("--y-unit", type=str, default=None, help="Optional explicit unit for y-axis label.")
     args = parser.parse_args()
 
@@ -365,7 +368,7 @@ def main() -> int:
         elif args.chart_type == "scatter_reg":
             if not args.x or not args.y:
                 raise SystemExit("--x and --y are required for scatter_reg")
-            chart_meta = plot_scatter_reg(df, args.x, args.y, args.out, source_sha, args.title)
+            chart_meta = plot_scatter_reg(df, args.x, args.y, args.out, source_sha, args.title, args.x_unit, args.y_unit)
         elif args.chart_type == "dist_grid":
             chart_meta = plot_dist_grid(df, col_list, args.out, source_sha, args.title)
         else:

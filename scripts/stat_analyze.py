@@ -50,7 +50,7 @@ def holm_bonferroni(p_values: Sequence[Optional[float]]) -> List[Optional[float]
     for rank, (orig_i, p) in enumerate(sorted_pairs):
         adj = min(1.0, p * (m - rank))
         running_max = max(running_max, adj)
-        out[orig_i] = round(running_max, 8)
+        out[orig_i] = running_max
     return out
 
 
@@ -69,7 +69,7 @@ def benjamini_hochberg_fdr(p_values: Sequence[Optional[float]]) -> List[Optional
         running_min = min(running_min, val)
         adjusted[rank] = running_min
     for rank, (orig_i, _) in enumerate(sorted_pairs):
-        out[orig_i] = round(adjusted[rank], 8)
+        out[orig_i] = adjusted[rank]
     return out
 
 
@@ -829,7 +829,15 @@ def main() -> int:
                 tid = sanitize_identifier(t)
                 if res.get("status") == "ok":
                     tst = res["tests"]
-                    put_metric(f"group.{tid}.by.{gid}.n_used", res["n_used"])
+                    prefix = f"group.{tid}.by.{gid}"
+                    put_metric(f"{prefix}.n_used", res["n_used"])
+                    # Use the ordered JSON entries so distinct labels cannot collapse after sanitizing.
+                    for i, info in enumerate(res["assumptions"]["normality_by_group"].values()):
+                        put_metric(f"{prefix}.per_group.{i}.n", info["n"])
+                        put_metric(f"{prefix}.per_group.{i}.shapiro_p", info["shapiro_p"])
+                    for i, pair in enumerate(tst.get("pairwise_posthoc", [])):
+                        for key in ("welch_p_holm", "welch_p_fdr_bh", "mann_whitney_p_holm", "mann_whitney_p_fdr_bh"):
+                            put_metric(f"{prefix}.pairwise_posthoc.{i}.{key}", pair[key])
                     put_metric(f"group.{tid}.by.{gid}.primary_test", tst["primary_test"])
                     put_metric(f"group.{tid}.by.{gid}.primary_stat", tst["primary_statistic"])
                     put_metric(f"group.{tid}.by.{gid}.primary_p", tst["primary_p_value"])

@@ -293,21 +293,13 @@ def run_single_query(
         rec["row_count"] = len(rows)
         rec["sample_rows"] = [dict(zip(cols, r)) for r in rows[:10]] if cols else []
 
-        # Detect multi-table JOIN duplicate-weighting / fan-out when sample_unit_col is specified
-        # or when a JOIN query repeats an apparent entity identifier column
-        is_join_sql = bool(re.search(r"\bJOIN\b", sql, re.IGNORECASE))
+        # Only the declared result grain determines whether repeated IDs are a defect.
         check_unit_col = sample_unit_col
-        if check_unit_col is None and is_join_sql and cols:
-            for c in cols:
-                cl = c.lower()
-                if cl in ("id", "sample_id", "subject_id", "batch_id", "patient_id", "entity_id") or cl.endswith("_id"):
-                    check_unit_col = c
-                    break
         if check_unit_col and check_unit_col in cols and len(rows) > 0:
             col_idx = cols.index(check_unit_col)
-            unit_vals = [r[col_idx] for r in rows if r[col_idx] is not None]
+            unit_vals = [r[col_idx] for r in rows if r[col_idx] not in (None, "")]
             distinct_units = len(set(unit_vals))
-            if distinct_units > 0 and len(rows) > distinct_units:
+            if len(unit_vals) > distinct_units:
                 from collections import Counter
                 counts = Counter(unit_vals)
                 duped = [(k, v) for k, v in counts.items() if v > 1]
@@ -316,18 +308,18 @@ def run_single_query(
                     "joined_row_count": len(rows),
                     "distinct_sample_units": distinct_units,
                     "duplicated_unit_count": len(duped),
-                    "fanout_ratio": round(len(rows) / distinct_units, 4),
+                    "fanout_ratio": round(len(unit_vals) / distinct_units, 4),
                     "sample_duplicated_units": [{"unit": k, "row_multiplicity": v} for k, v in duped[:10]],
                 }
                 rec["join_fanout"] = fanout_info
                 anomalies.append(
                     make_anomaly(
                         category="sqlite_join_fanout_duplicate_weighting",
-                        severity="error" if is_join_sql or sample_unit_col else "warning",
+                        severity="error",
                         source=name,
                         column=check_unit_col,
                         message=(
-                            f"Query '{name}' returned {len(rows)} rows for only {distinct_units} distinct "
+                            f"Query '{name}' returned {len(unit_vals)} non-empty IDs for only {distinct_units} distinct "
                             f"'{check_unit_col}' unit(s) (fan-out ratio {fanout_info['fanout_ratio']}x). "
                             f"Aggregating parent-level attributes directly on joined rows causes duplicate weighting; "
                             f"pre-aggregate child rows or deduplicate to '{check_unit_col}' grain first."
@@ -382,7 +374,7 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, required=True, help="Directory for audit log and exported CSVs.")
     parser.add_argument("--sql", type=str, default=None, help="Single read-only SQL query to execute.")
     parser.add_argument("--query-name", type=str, default="ad_hoc_query", help="Name for --sql query.")
-    parser.add_argument("--queries-json", type=Path, default=None, help="JSON list of {name, sql, export_csv?} queries.")
+    parser.add_argument("--queries-json", type=Path, default=None, help="JSON list of {name, sql, export_csv?, sample_unit_col?, question_id?} queries.")
     parser.add_argument("--export-table", action="append", default=[], help="Export entire table(s) to CSV.")
     args = parser.parse_args()
 

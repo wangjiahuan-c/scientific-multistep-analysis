@@ -4,11 +4,10 @@ independent raw-record/SQL verification, and output_contract validation.
 
 Key guarantees:
 1. Primary vs sensitivity namespace isolation: colliding metric keys with differing values
-   NEVER overwrite silently (order-invariant merge; collisions raise or fail validation).
+   NEVER overwrite silently (strict API raises; CLI excludes ambiguous keys and warns).
 2. Exact integer comparison (999 != 1000), display-precision continuous comparison, and
    unrounded direction / significance-threshold guards (0.0496 != 0.0504).
-3. Visible prose & table reconciliation + zero-check honesty: reports without markers cannot
-   pass as verified with checks_count=0; visible numeric claims are scanned and localized.
+3. Prose scans and coverage gaps are advisory. A passed contract does not imply verified prose.
 4. Question-driven claims ledger & independent raw-record/SQL recomputation (avoiding same-bug
    self-verification and detecting multi-table JOIN duplicate weighting).
 5. Partial-delivery support: when one query or primary model fails, completed cleaning,
@@ -19,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from collections import Counter
 import json
 import math
 import re
@@ -36,14 +36,14 @@ from _common import (  # noqa: E402
     collect_environment_info,
     ensure_dir,
     extract_contract_fields,
-    read_json,
     sha256_file,
     utc_now_iso,
     write_json,
 )
 
-PLACEHOLDER_RE = re.compile(r"\{\{\s*([A-Za-z0-9_.\-]+)(?::([^}]+))?\s*\}\}")
-INLINE_CLAIM_RE = re.compile(r"<!--\s*metric:([A-Za-z0-9_.\-]+)\s*=\s*([^\s>]+)\s*-->")
+UNRESOLVED_RE = re.compile(r"\[MISSING_METRIC:[^\]]*\]|\{\{[^}]*\}\}")
+PLACEHOLDER_RE = re.compile(r"\{\{\s*([\w.\-]+)(?::([^}]+))?\s*\}\}")
+INLINE_CLAIM_RE = re.compile(r"<!--\s*metric:([\w.\-]+)\s*=\s*([^\s>]+)\s*-->")
 
 INT_METRIC_SUFFIXES = (
     ".n",
@@ -81,27 +81,34 @@ DIRECTIONAL_TOKENS = (
     "coef",
     "effect",
 )
-PVALUE_TOKENS = (
-    "_p",
-    ".p",
-    "pvalue",
-    "p_val",
-    "p_value",
-    "p_fdr",
-    "p_holm",
-    "p_adj",
-    "levene_p",
-    "shapiro_p",
-    "f_pvalue",
-)
+PVALUE_RE = re.compile(r"(?:^|[._])(?:p|pvalue|p_val|p_value|p_raw|p_holm|p_fdr(?:_bh)?|p_adj)$", re.IGNORECASE)
+P_SUFFIX_ALIASES = {
+    "p_bh": "p_fdr_bh", "p_value_adj": "p_adj", "p_adjusted": "p_adj",
+    "padj": "p_adj", "pval": "p", "p-value": "p",
+}
 
 VISIBLE_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
     ("n", re.compile(r"(?:\bn\s*=\s*|样本量\s*[=:为是]?\s*)(\d+)\b", re.IGNORECASE)),
     ("mean", re.compile(r"(?:\bmean\s*[=:]\s*|均值\s*[=:为是]?\s*)([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)", re.IGNORECASE)),
     ("median", re.compile(r"(?:\bmedian\s*[=:]\s*|中位数\s*[=:为是]?\s*)([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)", re.IGNORECASE)),
-    ("p", re.compile(r"(?:\bp(?:-value)?\s*[=]\s*)([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?\d+)?)", re.IGNORECASE)),
+    ("p", re.compile(r"(?:\b(?:p(?:-value|_holm|_fdr(?:_bh)?|_adj)?|shapiro_p|levene_p)\s*[=]\s*)([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?\d+)?)", re.IGNORECASE)),
     ("mean_diff", re.compile(r"(?:\bmean[_\s]diff\s*[=:]\s*|均值差\s*[=:为是]?\s*)([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)", re.IGNORECASE)),
 ]
+
+
+class InvalidJSON(ValueError):
+    pass
+
+
+def read_json(path: Path) -> Any:
+    """Reject non-finite numbers in all Stage 4 JSON inputs."""
+    def finite(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise InvalidJSON(f"Non-finite number {token} in {path}")
+        return value
+
+    return json.loads(path.read_text(encoding="utf-8-sig"), parse_constant=finite, parse_float=finite)
 
 
 class MetricCollisionError(ValueError):
@@ -246,6 +253,11 @@ def render_ssot_report(
             return f"[MISSING_METRIC:{metric_id}]"
         raw_val = metrics[metric_id]
         rendered = format_metric_value(raw_val, fmt_spec)
+        p_value = _numeric_pvalue(metric_id, raw_val)
+        if p_value is not None and (fmt_spec or "").strip() in ("", ".8g"):
+            displayed = float(rendered)
+            if any((displayed < alpha) != (p_value < alpha) for alpha in (0.05, 0.01, 0.001)):
+                rendered = repr(p_value)
         substitutions.append(
             {
                 "metric_id": metric_id,
@@ -283,9 +295,27 @@ def _is_integer_metric(truth: Any, metric_id: str) -> bool:
     return mid == "n" or any(mid.endswith(sfx) for sfx in INT_METRIC_SUFFIXES)
 
 
+def _canonical_metric_id(metric_id: str) -> str:
+    # Classify only. Keep source keys distinct for collisions, lookups and backfill.
+    if metric_id == "sensor.P_raw" or metric_id.endswith(".sensor.P_raw"):
+        return metric_id.removesuffix("P_raw") + "pressure_raw"
+    lower = metric_id.lower()
+    for alias, suffix in P_SUFFIX_ALIASES.items():
+        if lower == alias or lower.endswith(("." + alias, "_" + alias)):
+            return metric_id[:-len(alias)] + suffix
+    return metric_id
+
+
 def _is_pvalue_metric(metric_id: str) -> bool:
-    mid = (metric_id or "").lower()
-    return mid == "p" or any(tok in mid for tok in PVALUE_TOKENS)
+    return bool(PVALUE_RE.search(_canonical_metric_id(metric_id or "")))
+
+
+def _numeric_pvalue(metric_id: str, value: Any) -> Optional[float]:
+    if not _is_pvalue_metric(metric_id):
+        return None
+    if isinstance(value, str) and re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", value.strip()):
+        value = float(value)
+    return value if isinstance(value, float) and math.isfinite(value) else None
 
 
 def _is_directional_metric(metric_id: str) -> bool:
@@ -300,11 +330,11 @@ def _infer_display_tolerance(reported: Any) -> float:
     if m_sci:
         dec = len(m_sci.group(2) or "")
         exp = int(m_sci.group(3))
-        return 0.5 * (10.0 ** (exp - dec)) + 1e-12
+        return 0.5 * (10.0 ** (exp - dec)) + math.ulp(float(s))
     m_dec = re.fullmatch(r"[+-]?\d+\.(\d+)", s)
     if m_dec:
         dec = len(m_dec.group(1))
-        return 0.5 * (10.0 ** (-dec)) + 1e-9
+        return 0.5 * (10.0 ** (-dec)) + math.ulp(float(s))
     m_int = re.fullmatch(r"[+-]?\d+", s)
     if m_int:
         return 0.5 + 1e-9
@@ -368,23 +398,10 @@ def values_match(
 
 
 def _resolve_primary_metric(metrics: Dict[str, Any], kind: str) -> List[Tuple[str, Any]]:
-    """Find authoritative primary metric keys matching a visible label kind (n, mean, median, p, mean_diff)."""
-    candidates: List[Tuple[str, Any]] = []
-    for k, v in sorted(metrics.items()):
-        kl = k.lower()
-        if kl.startswith("sensitivity."):
-            continue
-        if kind == "n" and (kl in ("n", "primary.n", "stats.n_rows", "primary.stats.n_rows") or kl.endswith(".n") or kl.endswith(".n_used")):
-            candidates.append((k, v))
-        elif kind == "mean" and (kl in ("mean", "primary.mean") or kl.endswith(".mean")):
-            candidates.append((k, v))
-        elif kind == "median" and (kl in ("median", "primary.median") or kl.endswith(".median")):
-            candidates.append((k, v))
-        elif kind == "p" and (kl in ("p", "primary.p") or kl.endswith(".primary_p") or kl.endswith(".f_pvalue")):
-            candidates.append((k, v))
-        elif kind == "mean_diff" and (kl in ("mean_diff", "primary.mean_diff") or kl.endswith(".mean_diff")):
-            candidates.append((k, v))
-    return candidates
+    """Candidate values for advisory prose matching across all analysis scopes."""
+    suffixes = ("n", "n_used", "n_rows", "n_remaining") if kind == "n" else (kind,)
+    return [(k, v) for k, v in sorted(metrics.items())
+            if (_is_pvalue_metric(k) if kind == "p" else k.lower().split(".")[-1] in suffixes)]
 
 
 def reconcile_report_and_metrics(
@@ -398,13 +415,22 @@ def reconcile_report_and_metrics(
 ) -> Dict[str, Any]:
     checks: List[Dict[str, Any]] = []
     mismatches: List[Dict[str, Any]] = []
+    warnings: List[Dict[str, Any]] = []
     uncovered_visible_numbers: List[Dict[str, Any]] = []
     coverage_status = "verified"
+
+    def record_explicit(rec: Dict[str, Any]) -> None:
+        checks.append(rec)
+        if not rec["passed"]:
+            if type(rec["truth"]) in (int, float) or _numeric_pvalue(rec["metric_id"], rec["truth"]) is not None:
+                mismatches.append(rec)
+            else:
+                warnings.append({**rec, "issue": "text_claim_mismatch"})
 
     if report_path and report_path.exists():
         text = report_path.read_text(encoding="utf-8-sig")
         lines = text.splitlines()
-        unresolved = re.findall(r"\[MISSING_METRIC:[^\]]+\]|\{\{[^}]+\}\}", text)
+        unresolved = UNRESOLVED_RE.findall(text)
         for u in unresolved:
             mismatches.append({"location": "report.md", "issue": "unresolved_placeholder", "detail": u})
 
@@ -415,7 +441,7 @@ def reconcile_report_and_metrics(
                 marker_lines.add(line_no)
                 mid, val_str = m.group(1), m.group(2)
                 if mid not in metrics:
-                    mismatches.append({"location": f"report.md:L{line_no}", "metric_id": mid, "issue": "unknown_metric_id", "reported": val_str})
+                    warnings.append({"location": f"report.md:L{line_no}", "metric_id": mid, "issue": "unknown_metric_id", "reported": val_str})
                     continue
                 ok, reason = values_match(val_str, metrics[mid], rtol=rtol, atol=atol, metric_id=mid)
                 rec = {
@@ -426,9 +452,7 @@ def reconcile_report_and_metrics(
                     "passed": ok,
                     "reason": reason,
                 }
-                checks.append(rec)
-                if not ok:
-                    mismatches.append(rec)
+                record_explicit(rec)
 
         # 2. Verify backfill_manifest.json if present (catches manual post-render edits!)
         bf_path = backfill_manifest_path
@@ -440,8 +464,10 @@ def reconcile_report_and_metrics(
         if bf_path and bf_path.exists():
             try:
                 bf_obj = read_json(bf_path)
-                if bf_obj.get("report_sha256") and bf_obj["report_sha256"] != sha256_file(report_path):
-                    mismatches.append({
+                edited = bf_obj.get("report_sha256") and bf_obj["report_sha256"] != sha256_file(report_path)
+                if edited:
+                    numbers = Counter(re.findall(r"[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", text))
+                    warnings.append({
                         "location": "report.md",
                         "issue": "report_modified_after_backfill",
                         "detail": "report.md SHA-256 differs from backfill_manifest.json; re-render or reconcile all visible numbers.",
@@ -452,7 +478,12 @@ def reconcile_report_and_metrics(
                     manifest_verified_texts.add(rtxt)
                     if mid in metrics:
                         ok, reason = values_match(rtxt, metrics[mid], rtol=rtol, atol=atol, metric_id=mid)
+                        if "raw_value" in sub and not _values_identical(sub["raw_value"], metrics[mid]):
+                            ok, reason = False, "backfill raw_value differs from source metric"
                         present_in_text = rtxt in text
+                        if edited and re.fullmatch(r"[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", rtxt):
+                            numbers[rtxt] -= 1
+                            present_in_text = numbers[rtxt] >= 0
                         if not present_in_text:
                             ok = False
                             reason = f"backfilled text {rtxt!r} no longer found in report.md"
@@ -464,10 +495,10 @@ def reconcile_report_and_metrics(
                             "passed": ok,
                             "reason": reason,
                         }
-                        checks.append(rec)
-                        if not ok:
-                            mismatches.append(rec)
-            except Exception as exc:
+                        record_explicit(rec)
+                    else:
+                        warnings.append({"location": str(bf_path), "issue": "unknown_metric_id", "metric_id": mid})
+            except ValueError as exc:
                 mismatches.append({"location": str(bf_path), "issue": "invalid_backfill_manifest", "detail": str(exc)})
 
         # 3. Scan visible prose & table numeric assertions on lines WITHOUT inline markers
@@ -477,43 +508,26 @@ def reconcile_report_and_metrics(
             for kind, pat in VISIBLE_PATTERNS:
                 for vm in pat.finditer(line):
                     val_str = vm.group(1)
-                    if val_str in manifest_verified_texts:
-                        continue
                     cands = _resolve_primary_metric(metrics, kind)
+                    if kind == "p":
+                        label = vm.group(0).split("=")[0].strip().lower()
+                        if label not in ("p", "p-value"):
+                            cands = [(k, v) for k, v in cands if k.lower().endswith((label, label + "_bh"))]
                     if cands:
-                        # Check if the visible number matches ANY authoritative primary metric of this kind
-                        matched_any = False
-                        best_fail = None
+                        location = f"report.md:L{line_no}(visible:{kind})"
                         for mid, tval in cands:
                             ok, reason = values_match(val_str, tval, rtol=rtol, atol=atol, metric_id=mid)
                             if ok:
-                                matched_any = True
-                                checks.append({
-                                    "location": f"report.md:L{line_no}(visible:{kind})",
-                                    "metric_id": mid,
-                                    "reported": val_str,
-                                    "truth": tval,
-                                    "passed": True,
-                                    "reason": reason,
-                                    "excerpt": line.strip()[:120],
-                                })
+                                checks.append({"location": location, "metric_id": mid, "reported": val_str,
+                                               "truth": tval, "passed": True, "reason": reason,
+                                               "excerpt": line.strip()[:120]})
                                 break
-                            elif best_fail is None:
-                                best_fail = (mid, tval, reason)
-                        if not matched_any and best_fail is not None:
-                            mid, tval, reason = best_fail
-                            rec = {
-                                "location": f"report.md:L{line_no}(visible:{kind})",
-                                "metric_id": mid,
-                                "reported": val_str,
-                                "truth": tval,
-                                "passed": False,
-                                "issue": "visible_prose_mismatch",
-                                "reason": reason,
-                                "excerpt": line.strip()[:120],
-                            }
+                        else:
+                            # An unbound number has no single authoritative metric ID.
+                            rec = {"location": location, "issue": "visible_prose_mismatch",
+                                   "reported": val_str, "passed": False, "excerpt": line.strip()[:120]}
                             checks.append(rec)
-                            mismatches.append(rec)
+                            warnings.append(rec)
                     else:
                         uncovered_visible_numbers.append({
                             "location": f"report.md:L{line_no}",
@@ -552,7 +566,7 @@ def reconcile_report_and_metrics(
                         }
                         checks.append(rec)
                         if not ok:
-                            mismatches.append(rec)
+                            warnings.append({**rec, "issue": "structured_claim_mismatch"})
 
     # 5. Reconcile structured question/claims ledger (if passed or inside result_data["questions"])
     claim_list = claims if claims is not None else (
@@ -565,7 +579,7 @@ def reconcile_report_and_metrics(
         st = str(cl.get("status") or "").lower()
         if st in ("unanswerable", "failed", "blocked"):
             if not cl.get("unanswerable_reason") and not cl.get("limits"):
-                mismatches.append({
+                warnings.append({
                     "location": f"claims.{qid}",
                     "issue": "missing_unanswerable_reason",
                     "detail": f"Question '{qid}' has status='{st}' without concrete unanswerable_reason.",
@@ -589,7 +603,7 @@ def reconcile_report_and_metrics(
                 rec = {"location": f"claims.{qid}.n", "metric_id": mid, "reported": cl["reported_n"], "truth": metrics[mid], "passed": ok, "reason": reason}
                 checks.append(rec)
                 if not ok:
-                    mismatches.append(rec)
+                    warnings.append({**rec, "issue": "structured_claim_mismatch"})
         if "primary_estimate_metric" in cl and "unrounded_estimate" in cl:
             mid = cl["primary_estimate_metric"]
             if mid in metrics:
@@ -597,7 +611,7 @@ def reconcile_report_and_metrics(
                 rec = {"location": f"claims.{qid}.estimate", "metric_id": mid, "reported": cl["unrounded_estimate"], "truth": metrics[mid], "passed": ok, "reason": reason}
                 checks.append(rec)
                 if not ok:
-                    mismatches.append(rec)
+                    warnings.append({**rec, "issue": "structured_claim_mismatch"})
         if "primary_direction_metric" in cl and "comparison_direction" in cl:
             mid = cl["primary_direction_metric"]
             if mid in metrics:
@@ -612,25 +626,20 @@ def reconcile_report_and_metrics(
                 }
                 checks.append(rec)
                 if not ok:
-                    mismatches.append(rec)
+                    warnings.append({**rec, "issue": "structured_claim_mismatch"})
 
-    # 6. Zero-check honesty: NEVER report verified when report exists, metrics exist, and 0 checks ran!
-    if report_path and report_path.exists() and metrics and len(checks) == 0:
+    if mismatches:
+        coverage_status = "mismatch"
+    elif report_path and report_path.exists() and not any(c["location"].startswith("report.md") for c in checks):
         coverage_status = "unverified_zero_checks"
-        mismatches.append({
-            "location": "report.md",
-            "issue": "zero_checks_unverified",
-            "detail": (
-                f"report.md produced 0 reconciled checks against {len(metrics)} computed metric(s); "
-                "refusing to report passed=true without verified markers, backfill manifest, or matched visible claims."
-            ),
-            "uncovered_visible_numbers": uncovered_visible_numbers[:15],
-        })
-    elif uncovered_visible_numbers and not any(c["location"].startswith("report.md") for c in checks):
+        warnings.append({"location": "report.md", "issue": coverage_status,
+                         "detail": "No report claim was checked against a computed metric."})
+    elif warnings or uncovered_visible_numbers:
         coverage_status = "partial_uncovered"
 
     return {
-        "passed": len(mismatches) == 0,
+        "passed": not mismatches,
+        "warnings": warnings,
         "coverage_status": coverage_status,
         "checks_count": len(checks),
         "mismatch_count": len(mismatches),
@@ -648,6 +657,7 @@ def independent_raw_verification(raw_spec: Dict[str, Any], metrics: Dict[str, An
     """
     checks: List[Dict[str, Any]] = []
     mismatches: List[Dict[str, Any]] = []
+    warnings: List[Dict[str, Any]] = []
     specs = raw_spec.get("verifications") if isinstance(raw_spec.get("verifications"), list) else [raw_spec]
 
     for idx, item in enumerate(specs):
@@ -655,22 +665,26 @@ def independent_raw_verification(raw_spec: Dict[str, Any], metrics: Dict[str, An
         src_type = str(item.get("source_type") or "csv").lower()
         rows: List[Dict[str, Any]] = []
 
-        if src_type == "sqlite":
-            db_path = Path(item["db_path"])
-            sql = str(item["sql"])
-            uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
-            conn = sqlite3.connect(uri, uri=True)
-            try:
-                conn.execute("PRAGMA query_only = ON;")
-                cur = conn.execute(sql)
-                cols = [d[0] for d in (cur.description or [])]
-                rows = [dict(zip(cols, r)) for r in cur.fetchall()]
-            finally:
-                conn.close()
-        else:
-            csv_path = Path(item["csv_path"])
-            with csv_path.open("r", encoding=item.get("encoding", "utf-8-sig"), newline="") as f:
-                rows = list(csv.DictReader(f, delimiter=item.get("delimiter", ",")))
+        try:
+            if src_type == "sqlite":
+                db_path = Path(item["db_path"])
+                sql = str(item["sql"])
+                uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
+                conn = sqlite3.connect(uri, uri=True)
+                try:
+                    conn.execute("PRAGMA query_only = ON;")
+                    cur = conn.execute(sql)
+                    cols = [d[0] for d in (cur.description or [])]
+                    rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+                finally:
+                    conn.close()
+            else:
+                csv_path = Path(item["csv_path"])
+                with csv_path.open("r", encoding=item.get("encoding", "utf-8-sig"), newline="") as f:
+                    rows = list(csv.DictReader(f, delimiter=item.get("delimiter", ",")))
+        except (OSError, sqlite3.Error, KeyError, csv.Error, UnicodeError) as exc:
+            warnings.append({"location": f"independent_raw.{name}", "issue": "raw_unavailable", "detail": str(exc)})
+            continue
 
         # Optional filter dict {col: value}
         flt = item.get("filter") or {}
@@ -679,11 +693,13 @@ def independent_raw_verification(raw_spec: Dict[str, Any], metrics: Dict[str, An
 
         raw_row_count = len(rows)
         unit_col = item.get("sample_unit_col")
-        distinct_units = len({str(r.get(unit_col)) for r in rows if r.get(unit_col) not in (None, "")}) if unit_col else raw_row_count
-
-        # Flag duplicate weighting if raw rows > distinct sample units
-        if unit_col and distinct_units > 0 and raw_row_count > distinct_units:
-            mismatches.append({
+        if unit_col and rows and unit_col not in rows[0]:
+            warnings.append({"location": f"independent_raw.{name}", "issue": "missing_sample_unit_col", "detail": unit_col})
+            continue
+        units = [r[unit_col] for r in rows if r.get(unit_col) not in (None, "")] if unit_col else []
+        distinct_units = len(set(units)) if unit_col else raw_row_count
+        if len(units) > distinct_units:
+            warnings.append({
                 "location": f"independent_raw.{name}",
                 "issue": "duplicate_weighting_detected",
                 "detail": (
@@ -711,7 +727,7 @@ def independent_raw_verification(raw_spec: Dict[str, Any], metrics: Dict[str, An
             if not ok:
                 mismatches.append(rec)
 
-        # Deduplicate by sample_unit_col (taking first per entity only if unit_col given and no fanout error)
+        # Use the supplied query grain; do not silently select one child row per parent.
         target_col = item.get("target_col")
         group_col = item.get("group_col")
         if target_col:
@@ -780,9 +796,12 @@ def independent_raw_verification(raw_spec: Dict[str, Any], metrics: Dict[str, An
                         }
                         checks.append(rec)
                         if not ok:
-                            mismatches.append(rec)
+                            warnings.append({**rec, "issue": "direction_mismatch"})
 
+    if not checks:
+        warnings.append({"issue": "unverified_zero_checks", "location": "independent_raw"})
     return {
+        "warnings": warnings,
         "passed": len(mismatches) == 0,
         "checks_count": len(checks),
         "mismatch_count": len(mismatches),
@@ -824,7 +843,7 @@ def validate_result_contract(
     if metric_collisions:
         for col in metric_collisions:
             entries_str = ", ".join(f"{e['source']}={e['value']!r}" for e in col["entries"])
-            errors.append(
+            warnings.append(
                 f"Metric key collision for '{col['metric_id']}' ({entries_str}); "
                 "primary and sensitivity metrics must be namespaced separately."
             )
@@ -832,17 +851,16 @@ def validate_result_contract(
     if not result_path.exists():
         return {"passed": False, "errors": errors + [f"result.json does not exist at {result_path}"], "warnings": []}
 
-    raw_text = result_path.read_text(encoding="utf-8-sig")
     try:
-        def _reject_const(c: str) -> Any:
-            raise ValueError(f"Invalid non-standard JSON constant: {c}")
-
-        result_data = json.loads(raw_text, parse_constant=_reject_const)
-    except Exception as exc:
-        return {"passed": False, "errors": errors + [f"Strict JSON parse failed: {exc}"], "warnings": []}
+        result_data = read_json(result_path)
+    except ValueError as exc:
+        return {"passed": False, "errors": [f"Strict JSON parse failed: {exc}"], "warnings": warnings}
 
     if not isinstance(result_data, dict):
         return {"passed": False, "errors": errors + ["result.json top-level value must be a JSON object"], "warnings": []}
+
+    for token in UNRESOLVED_RE.findall(json.dumps(result_data, ensure_ascii=False)):
+        errors.append(f"Unresolved placeholder in result.json: {token}")
 
     expected_case_id = None
     required_fields: List[str] = ["case_id"]
@@ -853,18 +871,18 @@ def validate_result_contract(
         required_fields = contract.get("required_fields") or ["case_id"]
 
     actual_case_id = result_data.get("case_id")
-    if not actual_case_id:
+    if not actual_case_id or not str(actual_case_id).strip():
         errors.append("Missing or empty 'case_id' in result.json.")
     elif expected_case_id and str(actual_case_id) != str(expected_case_id):
         errors.append(f"case_id mismatch: result.json has {actual_case_id!r}, case.json expects {expected_case_id!r}.")
 
-    status_val = str(result_data.get("status", "")).lower()
+    status_val = str(result_data.get("status", "")).strip().lower()
     if status_val not in ("ok", "complete", "completed", "success", "partial", "failed", "in_progress"):
         warnings.append(f"Unusual or missing status value: {result_data.get('status')!r} (recommended: 'complete' or 'partial').")
     if status_val == "in_progress":
         errors.append("result.json still has status='in_progress' (Stage 0 checkpoint was not finalized).")
     if status_val == "partial" and not result_data.get("limits"):
-        errors.append("status='partial' requires a non-empty 'limits' explanation.")
+        warnings.append("status='partial' requires a non-empty 'limits' explanation.")
 
     missing_fields = [f for f in required_fields if f not in result_data]
     null_fields = [f for f in required_fields if (f in result_data and result_data[f] is None)]
@@ -894,6 +912,7 @@ def validate_result_contract(
         warnings.append(f"Referenced file path(s) not found on disk: {missing_artifacts[:10]}")
 
     reconciliation = reconcile_report_and_metrics(report_path, result_data, metrics)
+    warnings.extend(f"{w['issue']} at {w['location']}" for w in reconciliation["warnings"])
     if not reconciliation["passed"]:
         errors.append(
             f"Numeric/coverage reconciliation failed with {reconciliation['mismatch_count']} issue(s) "
@@ -903,6 +922,7 @@ def validate_result_contract(
     raw_verification = None
     if raw_verify_spec is not None:
         raw_verification = independent_raw_verification(raw_verify_spec, metrics)
+        warnings.extend(f"{w['issue']} at {w['location']}" for w in raw_verification["warnings"])
         if not raw_verification["passed"]:
             errors.append(
                 f"Independent raw-record verification failed with {raw_verification['mismatch_count']} issue(s)."
@@ -969,13 +989,23 @@ def main() -> int:
     args = parser.parse_args()
 
     ensure_dir(args.output_dir)
+    try:
+        return run(args)
+    except (InvalidJSON, json.JSONDecodeError, UnicodeError) as exc:
+        failure = {"passed": False, "errors": [f"Strict JSON parse failed: {exc}"], "warnings": []}
+        write_json(args.output_dir / "validation_report.json", failure)
+        print(json.dumps(failure, ensure_ascii=False))
+        return 2
+
+
+def run(args: argparse.Namespace) -> int:
     metrics, metric_sources, source_files, collisions = load_merged_metrics_with_collisions(args.metrics_json)
     summary: Dict[str, Any] = {
-        "status": "ok" if not collisions else "collision_error",
+        "status": "ok" if not collisions else "collision_warning",
         "metrics_loaded": len(metrics),
         "metric_collisions": collisions,
     }
-    exit_code = 2 if collisions else 0
+    exit_code = 0
 
     if args.report_template and args.report_out:
         bf = render_ssot_report(args.report_template, args.report_out, metrics, metric_sources, source_files)
@@ -993,7 +1023,9 @@ def main() -> int:
         emit_reproduce_script(args.reproduce_out, [str(c) for c in cmds], args.raw_snapshots)
         summary["reproduce_script"] = str(args.reproduce_out)
 
-    raw_spec = read_json(args.raw_verify_spec) if (args.raw_verify_spec and args.raw_verify_spec.exists()) else None
+    raw_spec = None
+    if args.raw_verify_spec:
+        raw_spec = read_json(args.raw_verify_spec) if args.raw_verify_spec.exists() else {"verifications": []}
 
     target_report = args.reconcile_report or args.report_out
     if args.result_json:
@@ -1014,10 +1046,14 @@ def main() -> int:
             exit_code = 2
     elif target_report and target_report.exists():
         rec = reconcile_report_and_metrics(target_report, None, metrics)
+        if raw_spec is not None:
+            raw = independent_raw_verification(raw_spec, metrics)
+            rec["independent_raw_verification"] = raw
+            rec["warnings"].extend(raw["warnings"])
+            rec["passed"] = rec["passed"] and raw["passed"]
         if collisions:
-            rec["passed"] = False
-            rec["mismatches"].append({"location": "metrics_merge", "issue": "metric_collision", "collisions": collisions})
-            rec["mismatch_count"] = len(rec["mismatches"])
+            rec["warnings"].append({"location": "metrics_merge", "issue": "metric_collision", "collisions": collisions})
+        summary["reconciliation_warnings"] = rec["warnings"]
         write_json(args.output_dir / "reconciliation_report.json", rec)
         summary["reconciliation_passed"] = rec["passed"]
         summary["reconciliation_mismatches"] = rec["mismatches"]

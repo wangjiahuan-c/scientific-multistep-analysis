@@ -32,10 +32,10 @@ mkdir -p "$WORK_DIR" "$OUT_DIR"
 
 1. **Actual files are the sole source of truth**: Read `/input/case.json`, `task.md`, data dictionaries, and raw files directly. Never cite memorized textbook values for well-known datasets (variants such as Bezdek Iris vs. classic UCI Iris, or duplicate rows in Concrete/Iris, differ in real files).
 2. **Never silently drop or mutate data**: Every rename, unit conversion, type-coercion failure, duplicate decision, missing-value action, and outlier flag MUST be declared in `cleaning_rules.json` and logged in `cleaning_audit_log.json` and `anomaly_register.json`.
-3. **Default to `flag_only` + strict `primary.*` / `sensitivity.*` namespace isolation**: Unless the case explicitly instructs dropping duplicates/outliers, retain them with flags and run sensitivity analyses under explicit `--namespace sensitivity` (or `sensitivity.*` keys). Colliding metric keys with differing values NEVER silently overwrite; swapping `--metrics-json` file order MUST NOT alter primary conclusions.
-4. **Always verify statistical assumptions & entity grain first**: Before aggregating joined SQLite tables, check `sample_unit_col` fan-out in `sqlite_audit.py` (`sqlite_join_fanout_duplicate_weighting`) so multi-table JOINs never duplicate-weight parent subjects. Test normality within each group and variance homogeneity before selecting primary tests; store unrounded estimates, 95% CIs, and explicit comparison directions.
-5. **Avoid self-verification & reconcile visible prose numbers**: Never treat `checks_count=0` as verified. Use `report_and_validate.py` with `--raw-verify-spec` to independently recompute primary denominators, means, mean differences, and directions from raw CSV/SQLite, enforce exact integer comparison (e.g. `999 != 1000`), display-precision continuous tolerance, and unrounded direction/significance-threshold guards (e.g. `0.0496 != 0.0504`). Every workorder question in `question_index.json` / `result.json["questions"]` must have either verified evidence or an explicit `unanswerable_reason` (preserving partial deliverables when one query/model fails).
-6. **Budget discipline (64 requests / 900 seconds)**: Save an honest early checkpoint after Stage 0 (target ≤6 requests / 120s for intake & `question_index.json`, ≤24 requests / 420s for usable first draft, ≥44 requests / 650s verify-only, finish before 56 requests / 800s). Reserve final verification for one batch check → one targeted fix → one re-verification (`validation_report.json` must report `"passed": true`).
+3. **Retain by default**. Unless instructed otherwise, use `flag_only` with `--sensitivity-masks`. Keep `primary.*` and `sensitivity.*` separate. Never overwrite conflicting metrics.
+4. **Verify assumptions and grain**. Before aggregating SQLite data, check the declared sample unit for JOIN fan-out. For group comparisons check independence, within-group normality (Shapiro-Wilk / D'Agostino-Pearson) and variance homogeneity (median-centered Levene / Brown-Forsythe). Give the test rationale, effect size, direction, 95% CI and sensitivity results where available. For pairwise comparisons report Holm-Bonferroni + BH-FDR. Do not interpret rounded zero as an exact p-value.
+5. **Bind key numbers to evidence**. Use `{{metric_id}}` or explicit `<!-- metric:ID=VALUE -->` assertions. Free-text scans are advisory. Never describe zero checks as verification. Optionally verify against raw records in Stage 4. Match each question in `$WORK_DIR/question_index.json` to evidence or an explicit `unanswerable_reason` in `result.json`.
+6. **Budget discipline (64 requests / 900 seconds)**: Save an honest early checkpoint after Stage 0 (target ≤6 requests / 120s for intake & `question_index.json`, ≤24 requests / 420s for usable first draft, ≥44 requests / 650s verify-only, finish before 56 requests / 800s). Reserve time for one validation pass and at most one targeted repair and recheck.
 
 ## 4. Six-Stage Execution Playbook
 
@@ -62,6 +62,14 @@ python3 "$SKILL_DIR/scripts/sqlite_audit.py" \
   --queries-json "$WORK_DIR/queries.json"
 ```
 
+Use the actual table and column names. Omit `--export-table` if unnecessary. For JOINs use `--queries-json` with an array like this in `$WORK_DIR/queries.json`.
+
+```json
+[{"name":"parent","question_id":"Q1","sample_unit_col":"sample_id","sql":"SELECT s.sample_id, s.y, COUNT(r.reading_id) AS n_reads FROM samples s LEFT JOIN readings r ON r.sample_id=s.sample_id GROUP BY s.sample_id,s.y"}]
+```
+
+`sample_unit_col` is the unique, non-null output column at the intended grain, **inside the query object**. Select it explicitly. For detail rows use the child key. Without it no fan-out test runs. Check nulls separately. If `sqlite_join_fanout_duplicate_weighting` appears, aggregate children first for parent-level inference. Use `$OUT_DIR/query_parent.csv` as Stage 1 input for this example.
+
 Review `$OUT_DIR/sqlite_audit.json` for `sqlite_text_in_numeric_column`, `sqlite_foreign_key_violation`, `empty_sqlite_table`, or `sqlite_query_failure` anomalies.
 
 ### Stage 1 — Declarative Schema Alignment & Auditable Cleaning
@@ -74,6 +82,8 @@ python3 "$SKILL_DIR/scripts/clean_and_audit.py" \
   --out-dir "$OUT_DIR" \
   --rules "$WORK_DIR/cleaning_rules.json"
 ```
+
+If the data dictionary defines global missing codes, add `"missing_codes": [-999, "ND"]` to `cleaning_rules.json`. These extend the built-in tokens across all columns by exact text match after trimming whitespace. Zero remains valid unless explicitly listed.
 
 Outputs under `$OUT_DIR/`: `cleaned_data.csv`, `cleaning_audit_log.json`, `schema_mapping.json`, `sensitivity_masks.json`, `anomaly_register.json`.
 
@@ -90,8 +100,12 @@ python3 "$SKILL_DIR/scripts/stat_analyze.py" \
   --sensitivity-masks "$OUT_DIR/sensitivity_masks.json"
 ```
 
+- Read the flat `metrics` map. Default primary output keeps short aliases such as `stats.n_rows` and `desc.y.mean`. `primary.n` counts input rows. Check target-specific `n` and `n_used`. Group and post-hoc indices start at 0 in sorted group order and list order respectively. Check labels before citing them.
+- Automatic mask reruns write `sensitivity.*` only for nonempty exclusions. For a separate filtered run use `--namespace sensitivity --out-name stats_sensitivity.json` and add that file to Stage 4.
 - Omit `--group-col` or `--regression-target` if not applicable to the case; add `--cat-pair colA:colB` for contingency tests (`Chi-square` with expected-count check + `Fisher exact` + `Cramer's V`).
 - If the case requires domain-specific custom models (e.g., PCA, clustering, nonlinear fits, subgroup filters), run a clean deterministic script in `$WORK_DIR/` and emit a JSON file containing a flat `"metrics": {...}` dict so Stage 4 backfills and reconciles those numbers too!
+- Write p-values as JSON numbers. For custom suffixes use `p_fdr_bh` for `p_bh`, `p_adj` for `p_value_adj`, `p_adjusted` or `padj`, and `p` for `pval` or `p-value`. Stage 4 recognizes these aliases and finite decimal strings while retaining source IDs and raw values. Keep q-values and inequalities distinct.
+- Name physical quantities explicitly, e.g. `sensor.pressure_raw`. The exact qualified name `sensor.P_raw` is reserved for raw pressure, including under a namespace. For a sensor test use `sensor.welch_p_raw`. Bind each key number to its own metric ID, especially when tests share the same value.
 
 ### Stage 3 — Anti-Distortion Publication Figures & Mechanical Image Verification
 
@@ -134,7 +148,7 @@ Verify every figure has `"valid": true` and `"non_blank": true` in `$OUT_DIR/fig
    - Exact `case_id` from `/input/case.json`
    - **Every required field** from `output_contract` in `/input/case.json`
    - Honest `status` (`"complete"` or `"partial"` with explicit `limits`), `sources`, `anomalies`, `uncertainty`, `change_records`, `key_metrics`, and `artifacts` (all paths pointing to real existing files under `/app/output`)
-3. Record exact replay commands in `$WORK_DIR/commands.json` and run the mechanical gate:
+3. Record exact replay commands as a JSON string array in `$WORK_DIR/commands.json`. Load `clean.*` from the cleaning log and statistics from the stats file. For SQL metrics add `--metrics-json "$OUT_DIR/sqlite_audit.json"`. Repeat `--metrics-json` for each other source. Never cite a key excluded due to conflicting values.
 
 ```bash
 python3 "$SKILL_DIR/scripts/report_and_validate.py" \
@@ -150,7 +164,15 @@ python3 "$SKILL_DIR/scripts/report_and_validate.py" \
   --reproduce-out "$OUT_DIR/reproduce.sh"
 ```
 
-**Do NOT finish until `validation_report.json` reports `"passed": true` and exit code is `0`!** If exit code is `2`, read `$OUT_DIR/validation_report.json`, resolve every listed error (missing contract field, `NaN` literal, missing metric ID, or numeric drift), and re-run Stage 4.
+Optional independent check for unchanged row grain and units. Add `--raw-verify-spec "$WORK_DIR/raw.json"` to that command. Example `raw.json` for a numeric column `y` with no exclusions or conversions, using actual paths and IDs at runtime.
+
+```json
+{"source_type":"csv","csv_path":"/input/data.csv","target_col":"y","n_metric_id":"primary.n","mean_metric_id":"primary.desc.y.mean"}
+```
+
+For SQL use `"source_type":"sqlite"`, `db_path` and read-only `sql` instead of `csv_path`. Return one row per declared `sample_unit_col`. To check an edited report use `--reconcile-report "$OUT_DIR/report.md"` in place of both render flags.
+
+**Stop rule**. Only hard contract errors block completion. On exit 2 read `validation_report.json`, make at most one targeted repair, then recheck once. If errors remain, preserve partial work and disclose the limits. Record unresolved warnings in `uncertainty` and stop. Do not retry for warnings. Exit 0 alone does not verify every statement.
 
 ## 5. Exception Handling & Reference Index
 
@@ -161,4 +183,4 @@ Load these focused references on demand when encountering special cases:
 - `references/visualization_standards.md` — Chart selection matrix and anti-distortion checklist
 - `references/failure_recovery_playbook.md` — Deterministic handling of empty tables, missing columns, encoding errors, SQLite errors, zero-variance/div-by-zero, and budget exhaustion
 - `examples/minimal_case/` — Self-contained synthetic illustrative example (`README.md`, `case.json`, `lab_catalyst_raw.csv`, `lab_experiments.sql`, `expected_sample_output.json`)
-- `scripts/self_check.py` — Run `python3 "$SKILL_DIR/scripts/self_check.py"` to verify all 10 end-to-end and fault-injection checks
+- `scripts/self_check.py` — Run `python3 "$SKILL_DIR/scripts/self_check.py"` to verify all 13 end-to-end and fault-injection checks

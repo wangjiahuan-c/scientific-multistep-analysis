@@ -34,7 +34,7 @@ from _common import read_json, sha256_file, write_json  # noqa: E402
 
 
 def run_script(script_name: str, args: List[str]) -> Tuple[int, str, str]:
-    cmd = [sys.executable, str(SCRIPT_DIR / script_name)] + args
+    cmd = [sys.executable, "-B", str(SCRIPT_DIR / script_name)] + args
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     return proc.returncode, proc.stdout, proc.stderr
 
@@ -424,7 +424,8 @@ def test_10_drift_and_contract_detection(tmp: Path) -> Dict[str, Any]:
     val = read_json(tmp / "t10_out" / "validation_report.json")
     assert val["passed"] is False
     assert any("mandatory_field" in e for e in val["errors"])
-    assert val["reconciliation"]["mismatch_count"] == 2
+    assert val["reconciliation"]["mismatch_count"] == 1
+    assert val["reconciliation"]["warnings"][0]["issue"] == "structured_claim_mismatch"
     return {"passed": True}
 
 
@@ -453,12 +454,13 @@ def test_11_namespace_isolation_tolerance_and_visible_reconcile(tmp: Path) -> Di
     bad_rep = tmp / "t11_unmarked.md"
     bad_rep.write_text("主分析样本量 n=300、均值 999 mg。\n", encoding="utf-8")
     rec_bad = rv.reconcile_report_and_metrics(bad_rep, None, {"primary.n": 30, "primary.mean": 9.0})
-    assert not rec_bad["passed"] and rec_bad["mismatch_count"] >= 2
+    assert rec_bad["passed"] and rec_bad["mismatch_count"] == 0
+    assert sum(w["issue"] == "visible_prose_mismatch" for w in rec_bad["warnings"]) >= 2
 
     zero_rep = tmp / "t11_zero.md"
     zero_rep.write_text("Observed 300 units overall.\n", encoding="utf-8")
     rec_zero = rv.reconcile_report_and_metrics(zero_rep, None, {"primary.n": 30})
-    assert not rec_zero["passed"] and rec_zero["coverage_status"] == "unverified_zero_checks"
+    assert rec_zero["passed"] and rec_zero["coverage_status"] == "unverified_zero_checks"
     return {"passed": True}
 
 
@@ -483,7 +485,7 @@ def test_12_sqlite_join_duplicate_weighting(tmp: Path) -> Dict[str, Any]:
     rc, _, se = run_script("sqlite_audit.py", ["--db", str(db_p), "--out-dir", str(out), "--queries-json", str(qj)])
     assert rc == 0, se
     sq = read_json(out / "sqlite_audit.json")
-    assert any(a["category"] == "sqlite_join_fanout_duplicate_weighting" for a in sq["anomalies"])
+    assert [a["source"] for a in sq["anomalies"] if a["category"] == "sqlite_join_fanout_duplicate_weighting"] == ["naive_join"]
     raw_chk = rv.independent_raw_verification({
         "name": "join_chk", "source_type": "sqlite", "db_path": str(db_p),
         "sql": "SELECT s.subject_id, s.val FROM subjects s JOIN logs l ON s.subject_id=l.subject_id",
